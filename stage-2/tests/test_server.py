@@ -205,7 +205,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 5}, "F", "k3"), dup)
         self.assertEqual(call("POST", "/tokens", {"team_id": "t1", "token": "T1b", "day": 4}, "O", "k2")[0], 200)
         self.assertEqual(call("GET", "/deployments/d1", token="T1")[0], 401)
-        self.assertEqual(call("POST", "/releases", {"package": "x", "version": "1.0.0", "day": 4}, "F", "k9")[0], 409)
+        self.assertEqual(call("POST", "/releases", {"package": "x", "version": "1.0.0", "day": 3}, "F", "k9")[0], 409)
         again = call("GET", "/_test/export")[1]  # our own export imports again
         self.assertEqual(call("POST", "/_test/import", again)[0], 204)
 
