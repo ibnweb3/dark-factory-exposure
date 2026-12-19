@@ -842,7 +842,11 @@ def scale_requires_via_asof_plan():
         for v in vers:
             reqs = []
             if pi > 0:
-                for x in rnd.sample(pk[:pi], min(pi, rnd.randrange(0, 4))):     # acyclic: only earlier packages
+                deep = os.environ.get("SCALE_DEEP") == "1"
+                pick = rnd.sample(pk[:pi], min(pi, 10 if deep else rnd.randrange(0, 4)))
+                if deep and pk[pi - 1] not in pick:
+                    pick[0] = pk[pi - 1]                      # a chain through every package
+                for x in pick:     # acyclic: only earlier packages
                     a = rnd.randrange(0, 12); b = rnd.randrange(a + 1, 31)
                     reqs.append(rq(x, "1.%d.0" % a, "1.%d.0" % b) if rnd.random() < .6 else rq(x))
             req_of[(p, v)] = reqs
@@ -913,6 +917,7 @@ def scale_requires_via_asof_plan():
     rels = {("plain", p, vk("plain", v)): rr for (p, v), rr in req_of.items()}
     running = {d: {("plain", p): v for p, v in m.items()} for d, m in run_state.items()}
     pl = plan(7, 1000)
+    print("      plan slots=1000: %.0f ms" % run.LAST_MS[0])
     ok(run.LAST_MS[0] < 1000, "plan took %.0f ms" % run.LAST_MS[0])
     p = st_ok(pl, 201)["plan"]
     plan_ok(p, running, rels, "scale")
@@ -921,6 +926,7 @@ def scale_requires_via_asof_plan():
     for slots, day in ((1, 8), (5, 9), (40, 10)):
         t0 = time.time()
         p = st_ok(plan(day, slots), 201)["plan"]
+        print("      plan slots=%d: %.0f ms" % (slots, run.LAST_MS[0]))
         ok(run.LAST_MS[0] < 1000, "plan slots=%d took %.0f ms" % (slots, run.LAST_MS[0]))
         plan_ok(p, running, rels, "scale slots %d" % slots)
         ok(slot_count(p["upgrades"]) <= slots)
