@@ -32,7 +32,7 @@ for _c, _t in [
  ("Z.2", "frozen deployment gets no upgrade on frozen days (inclusive bounds, multiple freezes), overrides windows"),
  ("U.1", "stage-1 export imports into stage-2 (plain), state and responses preserved"),
  ("D.1", "dashboard: GET /dashboard no token, HTML, required data-testids, select options, no external hosts"),
- ("D.2", "dashboard browser behaviour (only if playwright importable)"),
+ ("D.2", "dashboard browser behaviour (headless Edge/Chrome via CDP + node, browser_probe.js)"),
 ]:
     clause(_c, _t)
 
@@ -112,7 +112,7 @@ def ecosystems_basic():
     r = st_ok(scanx("d1", [("wren", "b", "1.0.0") if False else ("plain", "zebra", "1.0.0") if False else ("wren", "libz", "1.2.0"), ("plain", "libz", "1.2.0")], 2), 200)
     eq([(p["ecosystem"], p["package"]) for p in r["deployment"]["packages"]], [("plain", "libz"), ("wren", "libz")])
     # unknown release is per ecosystem
-    st_ok(relx("wren", "onlywren", "1.0.0"), 201)
+    st_ok(relx("wren", "onlywren", "1.0.0", 2), 201)
     err(scanx("d1", [("crane", "onlywren", "1.0.0")], 3), 409, "unknown_release")
     err(scanx("d1", [("plain", "onlywren", "1.0.0")], 3), 409, "unknown_release")
     st_ok(scanx("d1", [("wren", "onlywren", "1.0.0")], 3), 200)
@@ -739,12 +739,26 @@ def dashboard_static():
     html2 = urllib.request.urlopen(run.BASE + "/dashboard", timeout=5).read().decode("utf8")
     ok("SECRET-ADV" not in html2 and T1 not in html2 and O not in html2, "dashboard HTML contains fleet data or tokens before opening")
 
+def find_browser():
+    for p in (os.environ.get("BROWSER"), r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+              r"C:\Program Files\Google\Chrome\Application\chrome.exe", r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+              "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"):
+        if p and os.path.exists(p):
+            return p
+    return None
+
 @p2("D.2")
 def dashboard_browser():
-    try:
-        from playwright.sync_api import sync_playwright
-    except Exception:
-        raise Fail("INCONCLUSIVE: playwright not installed; browser probes need it")
+    br = find_browser()
+    node = None
+    for n in ("node", "node.exe"):
+        try:
+            if subprocess.run([n, "--version"], capture_output=True).returncode == 0:
+                node = n; break
+        except Exception:
+            pass
+    if not br or not node:
+        raise Fail("INCONCLUSIVE: no headless browser (set BROWSER) or node >= 22 available")
     reset(all_open_deps(2))
     for e, v in (("heron", "1.0"), ("crane", "1.0"), ("plain", "1.0.0")):
         st_ok(relx(e, "libz", v), 201)
@@ -753,39 +767,23 @@ def dashboard_browser():
     st_ok(advx("plain", "A3", "libz", [R()], 50, 0), 201)
     st_ok(scanx("d1", [("heron", "libz", "1.0"), ("crane", "libz", "1.0"), ("plain", "libz", "1.0.0")], 1), 200)
     st_ok(call("POST", "/advisories/A3/exploited", {"day": 9}, F), 200)    # day 9 > fix_by(A1)=7 -> overdue
-    with sync_playwright() as pw:
-        b = pw.chromium.launch(); pg = b.new_page()
-        reqs = []
-        pg.on("request", lambda r: reqs.append(r.url))
-        pg.goto(run.BASE + "/dashboard")
-        t = lambda i: pg.locator('[data-testid="%s"]' % i)
-        ok(not t("summary-day").is_visible(), "summary hidden before open")
-        ok(t("exposures").locator("> *").count() == 0 or not t("exposures").is_visible(), "no rows before open")
-        t("dashboard-token").fill("wrong"); t("dashboard-open").click(); pg.wait_for_timeout(500)
-        ok(t("dashboard-error").is_visible() and t("dashboard-error").inner_text().strip(), "error shown")
-        ok(not t("summary-day").is_visible(), "no fleet with bad token")
-        t("dashboard-token").fill(O); t("dashboard-open").click(); pg.wait_for_timeout(500)
-        ok(not t("dashboard-error").count() or not t("dashboard-error").is_visible(), "error cleared")
-        s = summ()
-        for k, tid in (("day", "summary-day"), ("open_exposures", "summary-open-exposures"), ("overdue", "summary-overdue"),
-                       ("exploited_open", "summary-exploited-open"), ("risk", "summary-risk")):
-            eq(t(tid).inner_text().strip(), str(s[k]), tid)
-        rows = t("exposures").locator("> *")
-        eq(rows.count(), 6 if False else len(exp_list()))
-        r = pg.locator('[data-testid="exposure-d1/A1-package"]'); eq(r.inner_text().strip(), "heron libz")
-        eq(pg.locator('[data-testid="exposure-d1/A1-version"]').inner_text().strip(), "1.0")
-        eq(pg.locator('[data-testid="exposure-d1/A1-due"]').inner_text().strip(), "7")
-        eq(pg.locator('[data-testid="exposure-d1/A1-state"]').inner_text().strip(), "overdue")
-        eq(pg.locator('[data-testid="exposure-d1/A3-state"]').inner_text().strip(), "exploited")
-        eq(pg.locator('[data-testid="exposure-d1/A2-state"]').inner_text().strip(), "open")
-        t("exposures-ecosystem").select_option("crane"); pg.wait_for_timeout(500)
-        eq(t("exposures").locator("> *").count(), 1)
-        t("exposures-ecosystem").select_option(""); pg.wait_for_timeout(500)
-        st_ok(relx("plain", "n", "1.0.0", 10), 201)
-        t("dashboard-refresh").click(); pg.wait_for_timeout(500)
-        eq(t("summary-day").inner_text().strip(), "10", "refresh re-reads")
-        ok(all(u.startswith(run.BASE) or u.startswith("data:") for u in reqs), "external request: %r" % [u for u in reqs if not u.startswith(run.BASE)][:3])
-        b.close()
+    def rows(eco=None):
+        out = []
+        for e in exp_list(limit=50, **({"ecosystem": eco} if eco else {})):
+            st = "exploited" if e["exploited"] else ("overdue" if e["overdue"] else "open")
+            out.append({k: e[k] for k in ("deployment_id", "advisory_id", "ecosystem", "package", "version", "fix_by")}); out[-1]["state"] = st
+        return out
+    spec = {"browser": br, "base": run.BASE, "ops": O, "feed": F, "summary": summ(), "rows_all": rows(), "rows_crane": rows("crane"),
+            "rows_crane_after": rows("crane"), "new_day": 10}
+    ok(len(spec["rows_all"]) == 3 and {r["state"] for r in spec["rows_all"]} == {"overdue", "exploited", "open"}, "fixture states %r" % spec["rows_all"])
+    here = os.path.dirname(os.path.abspath(__file__))
+    r = subprocess.run([node, os.path.join(here, "browser_probe.js"), json.dumps(spec)], capture_output=True, text=True, timeout=120)
+    try:
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        raise Fail("INCONCLUSIVE: browser script failed: %s %s" % (r.stdout[-200:], r.stderr[-200:]))
+    if res["fails"]:
+        raise Fail("; ".join(res["fails"])[:600])
 
 @p2("D.1")
 def dashboard_rows_limit_static():

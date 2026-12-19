@@ -66,7 +66,7 @@ def call(method, path, body=None, tok=None, key=AUTO, raw=None, headers=None, ti
         js = json.loads(txt) if txt else None
     except Exception:
         js = {"_raw": txt.decode("utf8", "replace")}
-    if STRIP[0]:
+    if STRIP[0] and not path.startswith("/_test/export"):
         js = strip_plain(js)
     return st, js
 
