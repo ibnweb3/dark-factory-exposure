@@ -522,12 +522,12 @@ def scans():
     # other deployments unaffected
     eq(dep("d2")[1]["deployment"]["packages"], [])
     # sorted as strings: "a-b" < "a0"? '-'(45) < '0'(48)
-    st_ok(rel("a0", "1.0.0"), 201); st_ok(rel("a-b", "1.0.0"), 201); st_ok(rel("a", "1.0.0"), 201)
+    st_ok(rel("a0", "1.0.0", 5), 201); st_ok(rel("a-b", "1.0.0", 5), 201); st_ok(rel("a", "1.0.0", 5), 201)
     r = st_ok(scan("d1", [("a0", "1.0.0"), ("libz", "1.0.0"), ("a-b", "1.0.0"), ("a", "1.0.0")], 6), 200)
     eq([p["package"] for p in r["deployment"]["packages"]], ["a", "a-b", "a0", "libz"], "string order")
     # 30 packages
     for i in range(30):
-        st_ok(rel("pk%02d" % i, "1.0.0"), 201)
+        st_ok(rel("pk%02d" % i, "1.0.0", 6), 201)
     r = st_ok(scan("d1", [("pk%02d" % i, "1.0.0") for i in reversed(range(30))], 7), 200)
     eq([p["package"] for p in r["deployment"]["packages"]], ["pk%02d" % i for i in range(30)])
 
@@ -631,7 +631,7 @@ def exposure_close_reopen():
 def exposure_flags_and_summary():
     reset()
     st_ok(rel("p", "1.0.0", 0), 201)
-    st_ok(adv("A", "p", [R()], 80, 1, 0), 201)       # sev 80 -> +30
+    st_ok(adv("A", "p", [R(None, "2.0.0")], 80, 1, 0), 201)       # sev 80 -> +30
     st_ok(scan("d1", [("p", "1.0.0")], 0), 200)       # d1 crit 3, fix_by 30
     st_ok(scan("d3", [("p", "1.0.0")], 0), 200)       # d3 crit 5, fix_by 30
     eq(summ(), {"day": 0, "open_exposures": 2, "overdue": 0, "exploited_open": 0, "risk": (3 + 5) * 80}, "baseline")
@@ -1034,35 +1034,35 @@ def idem_replay():
     eq(p1[0], 201)
     eq(plan(7, 3, key=k5), p1, "plan replay")
     # scan replay does not revert later scan (rule 1)
-    st_ok(rel("p", "2.0.0", 1), 201)
+    st_ok(rel("p", "2.0.0", 7), 201)
     k6 = uid()
-    s1 = scan("d1", [("p", "1.0.0")] if False else [("q", "1.0.0")], 1, key=k6)
+    s1 = scan("d1", [("q", "1.0.0")], 7, key=k6)
     eq(s1[0], 200)
-    st_ok(scan("d1", [], 2), 200)
-    eq(scan("d1", [("q", "1.0.0")], 1, key=k6), s1, "replayed scan response")
+    st_ok(scan("d1", [], 8), 200)
+    eq(scan("d1", [("q", "1.0.0")], 7, key=k6), s1, "replayed scan response")
     eq(dep("d1")[1]["deployment"]["packages"], [], "replay of old scan did not change what is run")
     # exploited replay (200 then replay, not already_exploited)
-    st_ok(adv("A", "p", [R()], 5, 5, 2), 201)
+    st_ok(adv("A", "p", [R()], 5, 5, 9), 201)
     k7 = uid()
-    e1 = call("POST", "/advisories/A/exploited", {"day": 3}, F, key=k7)
+    e1 = call("POST", "/advisories/A/exploited", {"day": 10}, F, key=k7)
     eq(e1[0], 200)
-    eq(call("POST", "/advisories/A/exploited", {"day": 3}, F, key=k7), e1)
+    eq(call("POST", "/advisories/A/exploited", {"day": 10}, F, key=k7), e1)
     # change replay
     k8 = uid()
-    c1 = call("POST", "/deployments/d1/changes", {"day": 4, "criticality": 4}, O, key=k8)
-    st_ok(call("POST", "/deployments/d1/changes", {"day": 5, "criticality": 2}, O), 200)
-    eq(call("POST", "/deployments/d1/changes", {"day": 4, "criticality": 4}, O, key=k8), c1, "change replay (stale day irrelevant)")
+    c1 = call("POST", "/deployments/d1/changes", {"day": 11, "criticality": 4}, O, key=k8)
+    st_ok(call("POST", "/deployments/d1/changes", {"day": 12, "criticality": 2}, O), 200)
+    eq(call("POST", "/deployments/d1/changes", {"day": 11, "criticality": 4}, O, key=k8), c1, "change replay (stale day irrelevant)")
     eq(dep("d1")[1]["deployment"]["criticality"], 2, "replay did not re-apply")
     # tokens replay
     k9 = uid()
-    t1 = call("POST", "/tokens", {"team_id": "t2", "token": "tt1", "day": 6}, O, key=k9)
+    t1 = call("POST", "/tokens", {"team_id": "t2", "token": "tt1", "day": 13}, O, key=k9)
     eq(t1[0], 200)
-    eq(call("POST", "/tokens", {"team_id": "t2", "token": "tt1", "day": 6}, O, key=k9), t1, "token replay not token_taken")
+    eq(call("POST", "/tokens", {"team_id": "t2", "token": "tt1", "day": 13}, O, key=k9), t1, "token replay not token_taken")
     st_ok(dep("d3", "tt1"), 200)
     # advisory replay
     k10 = uid()
-    ad = adv("ZZ", "p", [R()], 1, 1, 6, key=k10)
-    eq(adv("ZZ", "p", [R()], 1, 1, 6, key=k10), ad)
+    ad = adv("ZZ", "p", [R()], 1, 1, 14, key=k10)
+    eq(adv("ZZ", "p", [R()], 1, 1, 14, key=k10), ad)
 
 @probe("12.3")
 def idem_reuse():
