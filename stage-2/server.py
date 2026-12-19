@@ -36,7 +36,8 @@ def invalid(message):
 
 
 def canonical(obj):
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    """Canonical JSON text; a JSON round trip first so int keys sort as the strings they become."""
+    return json.dumps(json.loads(json.dumps(obj)), sort_keys=True, separators=(",", ":"))
 
 
 def digest(obj):
