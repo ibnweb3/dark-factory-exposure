@@ -1,0 +1,52 @@
+# Stage-1 checklist (auditor)
+
+- 1.1 A deployment runs exactly what its latest scan reported; nothing else (plans, changes) alters it
+- 1.2 Exposed to advisory exactly while running its package at a version inside one of its ranges
+- 1.3 Plan: only deployments with plan day in windows, only run packages, only to released newer version, <= slots, <=1 per deployment+package
+- 1.4 Plan has fewer than slots upgrades only when no further allowed upgrade would close an open exposure
+- 1.5 fix_by set at open, never changes
+- 1.6 Concurrency and retries safe
+- 2.1 GET /health 200 when ready; image honours PORT env
+- 2.2 Limits: 50 concurrent, data volume max, per-request <1s
+- 2.3 State and every sent response survive hard kill/restart
+- 3.1 day integer >=0 on state-changing requests (type/range validation)
+- 3.2 day below highest accepted -> 409 stale_time, no change; equal day allowed
+- 3.3 Highest day rises only with 200/201
+- 3.4 Window membership is day mod 7
+- 3.5 Version grammar MAJOR.MINOR.PATCH, <=9 digits, no leading zeros, else 422
+- 3.6 Versions compare numerically per component
+- 3.7 Range semantics: introduced inclusive, fixed exclusive, nulls; introduced<fixed else 422
+- 3.8 Package name and id patterns (boundaries)
+- 3.9 Names/ids order as plain strings
+- 4.1 Error envelope {error:{code,message}}
+- 4.2 Malformed body/missing/wrong type/out of range/unknown field (also nested) -> 422; unknown path id -> 404
+- 4.3 Check order: token, role, path ids, body, repeated key, stale_time, state
+- 4.4 Reset: 204, replaces all state, day=0; invalid body 422 and no change (uniqueness, ranges, unknown team)
+- 5.1 401 unauthenticated for missing/unknown token; health and /_test need no token
+- 5.2 403 forbidden per caller table
+- 5.3 Other team's deployment is 404 to a team
+- 5.4 POST /tokens: selector validation, unknown team 404, token_taken (current or past, any caller), old token dead, new works, no token echoed
+- 6.1 Releases: 201 shape, already_released 409
+- 7.1 Advisories: 201 shape, ranges 1..10, severity 0..100, likelihood 0..1000, already_exists, package need not be released
+- 7.2 Exploited: 200 shape, already_exploited, unknown 404; GET advisory ops only
+- 8.1 Scan replaces list, empty list, duplicate package 422, unknown_release 409, last_scan_day, packages sorted by package
+- 8.2 Change: needs day + criticality and/or windows, validation, applied from request
+- 9.1 Exposure opens through scan or advisory publication with opened_day = that day; fields shape
+- 9.2 fix_by offsets by severity thresholds 90/70/40
+- 9.3 Exposure closes when it stops holding; reopen is a new exposure; continuing exposure keeps opened_day
+- 9.4 exploited and overdue flags (overdue strictly day > fix_by)
+- 9.5 GET /exposures order, limit/after/has_more, deployment_id filter, team scoping, 404/422 cases
+- 10.1 Plan: 201 shape, slots 0..1000, already_planned, changes nothing run
+- 10.2 Upgrade must close an exposure when possible (version outside advisory ranges)
+- 11.1 Weight formula and /summary figures (exploited x10, overdue x5, criticality at day)
+- 12.1 Idempotency-Key required/valid (1..200 chars) on the 7 POST endpoints
+- 12.2 Repeat same key+body returns identical response, no second effect, incl. refusals
+- 12.3 Same key different body/path -> 409 idempotency_key_reuse; keys scoped to caller
+- 12.4 Repeat recognised before stale_time; keys survive token rotation
+- 12.5 Repeat recognised after restart
+- 13.1 Export/import round trip restores everything incl. responses; 204
+- 13.2 Import of foreign doc 422 and no change
+- 14.1 Starting policy quality (SOFT): weight-ranked slot choice, tie-break
+
+Run: python probes/run.py http://localhost:PORT [-k name] [--no-large]; RESTART_CMD='docker kill -s KILL <c> && docker start <c>' enables restart probes. HARD fails vs SOFT (WARN) = starting-policy quality only.
+Spec ambiguity: POST /tokens body for feed/scanner rotation (probe tries feed:true / role:feed; INCONCLUSIVE if none 200).
