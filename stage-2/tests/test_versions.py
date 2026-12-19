@@ -46,6 +46,12 @@ class VersionOrder(unittest.TestCase):
         with self.assertRaises(ValueError):
             k("other", "1.0.0")
 
+    def test_trailing_newline_and_hashable(self):
+        for eco, text in (("plain", "1.0.0"), ("wren", "1.0.0-rc.1"), ("heron", "2.0rc1"), ("crane", "1:2.0~rc1-1")):
+            hash(k(eco, text))
+            with self.assertRaises(ValueError):
+                k(eco, text + chr(10))
+
     def test_ecosystems(self):
         self.assertEqual(ECOSYSTEMS, ("plain", "wren", "heron", "crane"))
 
