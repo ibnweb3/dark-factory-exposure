@@ -7,6 +7,7 @@ as fresh dicts/lists preserving whether optional fields (such as "ecosystem" or
 remain exact across earlier-stage export replays.
 """
 
+from functools import lru_cache
 import re
 
 import versions
@@ -36,6 +37,11 @@ def _freeze_key(key):
             return tuple(_freeze_key(x) for x in key)
         return key
     return key
+
+
+@lru_cache(maxsize=8192)
+def _parse_version_cached(ecosystem: str, value: str):
+    return _freeze_key(versions.parse_version(ecosystem, value))
 
 
 def _check_object(obj, required, optional=(), ctx="body"):
@@ -73,16 +79,16 @@ def validate_package(value, field="package") -> str:
 
 def parse_version(ecosystem: str, value, field="version"):
     """Parse a version string in `ecosystem` into a hashable, comparable key."""
-    validate_ecosystem(ecosystem, "ecosystem")
+    if ecosystem not in ECOSYSTEM_SET:
+        validate_ecosystem(ecosystem, "ecosystem")
     if not isinstance(value, str) or len(value) > versions.MAX_LEN:
         raise _fail(f"{field} must be a valid {ecosystem} version (max {versions.MAX_LEN} chars)")
     if "\n" in value or "\r" in value:
         raise _fail(f"{field} must not contain control characters")
     try:
-        key = versions.parse_version(ecosystem, value)
+        return _parse_version_cached(ecosystem, value)
     except ValueError as exc:
         raise _fail(f"{field}: {exc}") from None
-    return _freeze_key(key)
 
 
 def validate_day(value, field="day") -> int:

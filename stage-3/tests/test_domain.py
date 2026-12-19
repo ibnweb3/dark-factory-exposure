@@ -2635,9 +2635,84 @@ class TestStage3QuarterAndScale(unittest.TestCase):
         self.assertGreater(s3["risk"], s1["risk"])
         self.assertEqual(len(e1["exposures"]), 500)
         self.assertTrue(all("via" in item for item in e1["exposures"]))
-        self.assertLess(t_plan, 2.0, f"Stage-3 scale plan took {t_plan:.3f}s")
+        self.assertLess(t_plan, 1.0, f"Stage-3 scale plan took {t_plan:.3f}s")
         self.assertLess(t_sum, 0.5, f"Stage-3 scale summary(as_of) took {t_sum:.3f}s")
         self.assertLess(t_exp, 0.5, f"Stage-3 scale exposures(as_of) took {t_exp:.3f}s")
+
+    def test_stage3_max_volume_600_advisories_subsecond_plan(self):
+        """300 deployments x 30 packages x 600 advisories with coupled requires completes well under 1s."""
+        rng = random.Random(2026600)
+        teams = [{"team_id": f"t{i}", "token": f"tok-{i}"} for i in range(10)]
+        deployments = [
+            {
+                "deployment_id": f"d{i:03d}",
+                "team_id": f"t{i % 10}",
+                "criticality": (i % 5) + 1,
+                "windows": [0, 1, 2, 3, 4, 5, 6],
+            }
+            for i in range(300)
+        ]
+        d = Domain()
+        d.reset(validation.validate_reset(make_reset_cfg(teams=teams, deployments=deployments)))
+
+        ecos = ("plain", "wren", "heron", "crane")
+        # 30 packages total across 4 ecosystems, organized into coupled dependency DAGs/triples.
+        # 30 releases per package (900 releases) and 600 advisories across those 30 packages.
+        pkgs_meta = [(ecos[p % 4], f"pkg-{p:02d}", p) for p in range(30)]
+        for eco, pkg, p in pkgs_meta:
+            idx_in_eco = p // 4
+            for v in range(1, 31):
+                reqs = []
+                if idx_in_eco % 3 in (1, 2):
+                    lib_p = (idx_in_eco - (idx_in_eco % 3)) * 4 + (p % 4)
+                    lib_pkg = f"pkg-{lib_p:02d}"
+                    rng_obj = (
+                        {"introduced": "1.0.0", "fixed": "16.0.0"}
+                        if v <= 15
+                        else {"introduced": "16.0.0", "fixed": None}
+                    )
+                    reqs.append({"package": lib_pkg, "range": rng_obj})
+                d.release(
+                    {
+                        "ecosystem": eco,
+                        "package": pkg,
+                        "version": f"{v}.0.0",
+                        "day": 1,
+                        "requires": reqs,
+                    }
+                )
+
+        for a in range(600):
+            eco, pkg, _ = pkgs_meta[a % 30]
+            d.advisory(
+                {
+                    "advisory_id": f"ADV-{a:04d}",
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "ranges": [{"introduced": "1.0.0", "fixed": f"{16 + (a % 10)}.0.0"}],
+                    "severity": 40 + (a % 60),
+                    "likelihood": 100 + (a % 900),
+                    "day": 2,
+                }
+            )
+
+        for i in range(300):
+            pkgs = [
+                {
+                    "ecosystem": eco,
+                    "package": pkg,
+                    "version": f"{1 + ((i + p) % 10)}.0.0",
+                }
+                for eco, pkg, p in pkgs_meta
+            ]
+            d.scan(f"d{i:03d}", {"day": 3, "packages": pkgs})
+
+        t0 = time.perf_counter()
+        resp = d.plan({"day": 4, "slots": 120})
+        t_plan = time.perf_counter() - t0
+        check_plan_invariants(d, 4, 120, resp)
+        self.assertGreater(len(resp["plan"]["upgrades"]), 0)
+        self.assertLess(t_plan, 1.0, f"Max-volume 600-advisory plan took {t_plan:.3f}s")
 
 
 if __name__ == "__main__":
