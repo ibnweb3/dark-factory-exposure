@@ -2714,6 +2714,129 @@ class TestStage3QuarterAndScale(unittest.TestCase):
         self.assertGreater(len(resp["plan"]["upgrades"]), 0)
         self.assertLess(t_plan, 1.0, f"Max-volume 600-advisory plan took {t_plan:.3f}s")
 
+    def test_stage3_max_volume_dense_random_requires_subsecond_plan(self):
+        """300 deployments x 30 pkgs, 3000 releases with 0-3 random acyclic requires, 600 advs, slots=1000."""
+        for n_pkgs in (100, 30):
+            rng = random.Random(20261000 + n_pkgs)
+            d = Domain()
+            teams = [{"team_id": f"t{i}", "token": f"tok-{i}"} for i in range(10)]
+            deployments = [
+                {
+                    "deployment_id": f"d{i:03d}",
+                    "team_id": f"t{i % 10}",
+                    "criticality": (i % 5) + 1,
+                    "windows": [0, 1, 2, 3, 4, 5, 6],
+                }
+                for i in range(300)
+            ]
+            d.reset(validation.validate_reset(make_reset_cfg(teams=teams, deployments=deployments)))
+
+            ecos = ("plain", "wren", "crane", "heron")
+            n_rels = 3000 // n_pkgs
+            by_eco = {e: [] for e in ecos}
+            for p in range(n_pkgs):
+                eco = ecos[p % 4]
+                pkg = f"pkg-{p:03d}"
+                earlier = by_eco[eco]
+                for v in range(n_rels):
+                    k = rng.randint(0, min(3, len(earlier)))
+                    reqs = []
+                    for t in rng.sample(earlier, k):
+                        if rng.random() < 0.6:
+                            a = rng.randint(0, max(0, n_rels - 5))
+                            b = rng.randint(a + 1, n_rels)
+                            reqs.append({"package": t, "range": {"introduced": f"1.{a}.0", "fixed": f"1.{b}.0"}})
+                        else:
+                            a = rng.randint(0, n_rels - 1)
+                            reqs.append({"package": t, "range": {"introduced": f"1.{a}.0", "fixed": None}})
+                    d.release({"ecosystem": eco, "package": pkg, "version": f"1.{v}.0", "day": 1, "requires": reqs})
+                earlier.append(pkg)
+
+            for a in range(600):
+                p = rng.randrange(n_pkgs)
+                eco = ecos[p % 4]
+                pkg = f"pkg-{p:03d}"
+                lo = rng.randint(0, n_rels // 2)
+                hi = rng.randint(lo + 1, n_rels)
+                d.advisory(
+                    {
+                        "advisory_id": f"ADV-{a:04d}",
+                        "ecosystem": eco,
+                        "package": pkg,
+                        "ranges": [{"introduced": f"1.{lo}.0", "fixed": f"1.{hi}.0"}],
+                        "severity": rng.randint(10, 100),
+                        "likelihood": rng.randint(0, 1000),
+                        "day": 2,
+                    }
+                )
+
+            for i in range(300):
+                chosen = rng.sample(range(n_pkgs), 30)
+                pkgs = [
+                    {
+                        "ecosystem": ecos[p % 4],
+                        "package": f"pkg-{p:03d}",
+                        "version": f"1.{rng.randint(0, n_rels // 3)}.0",
+                    }
+                    for p in chosen
+                ]
+                d.scan(f"d{i:03d}", {"day": 3, "packages": pkgs})
+
+            t0 = time.perf_counter()
+            resp = d.plan({"day": 7, "slots": 1000})
+            t_plan = time.perf_counter() - t0
+            check_plan_invariants(d, 7, 1000, resp, check_rule4_sets=False)
+            self.assertGreater(len(resp["plan"]["upgrades"]), 0)
+            self.assertLess(
+                t_plan,
+                1.0,
+                f"Dense random requires plan (n_pkgs={n_pkgs}, n_rels={n_rels}) took {t_plan:.3f}s",
+            )
+
+        # Exhaustively verify Rule 4 on a smaller dense random acyclic requires graph.
+        rng = random.Random(202604)
+        d_small = Domain()
+        teams = [{"team_id": "t0", "token": "tok-0"}]
+        deps = [
+            {"deployment_id": f"d{i:02d}", "team_id": "t0", "criticality": (i % 5) + 1, "windows": [0, 1, 2, 3, 4, 5, 6]}
+            for i in range(12)
+        ]
+        d_small.reset(validation.validate_reset(make_reset_cfg(teams=teams, deployments=deps)))
+        earlier = []
+        for p in range(8):
+            pkg = f"p{p}"
+            for v in range(6):
+                reqs = []
+                for t in rng.sample(earlier, rng.randint(0, min(2, len(earlier)))):
+                    a = rng.randint(0, 4)
+                    b = rng.randint(a + 1, 6) if rng.random() < 0.6 else None
+                    reqs.append({"package": t, "range": {"introduced": f"1.{a}.0", "fixed": f"1.{b}.0" if b else None}})
+                d_small.release({"ecosystem": "wren", "package": pkg, "version": f"1.{v}.0", "day": 1, "requires": reqs})
+            earlier.append(pkg)
+        for a in range(16):
+            pkg = f"p{a % 8}"
+            lo = rng.randint(0, 2)
+            hi = rng.randint(lo + 1, 5)
+            d_small.advisory(
+                {
+                    "advisory_id": f"A-{a:02d}",
+                    "ecosystem": "wren",
+                    "package": pkg,
+                    "ranges": [{"introduced": f"1.{lo}.0", "fixed": f"1.{hi}.0"}],
+                    "severity": rng.randint(10, 100),
+                    "likelihood": rng.randint(0, 1000),
+                    "day": 2,
+                }
+            )
+        for i in range(12):
+            pkgs = [
+                {"ecosystem": "wren", "package": f"p{p}", "version": f"1.{rng.randint(0, 2)}.0"}
+                for p in range(8)
+            ]
+            d_small.scan(f"d{i:02d}", {"day": 3, "packages": pkgs})
+        resp_small = d_small.plan({"day": 7, "slots": 40})
+        check_plan_invariants(d_small, 7, 40, resp_small, check_rule4_sets=True)
+
 
 if __name__ == "__main__":
     unittest.main()

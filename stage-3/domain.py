@@ -44,7 +44,10 @@ import validation  # noqa: E402
 
 _INT_RE = re.compile(r"[0-9]+", re.ASCII)
 _HORIZON_CAP = 30
-_CSP_NODE_LIMIT = 4000
+_CSP_CAND_NODES_P1 = 60
+_CSP_TOTAL_NODES_P1 = 300
+_CSP_CAND_NODES_P2 = 150
+_CSP_TOTAL_NODES_P2 = 800
 
 
 def _sla_days(severity: int) -> int:
@@ -437,15 +440,23 @@ class _DepPlanCtx:
         "fixed_rev_reqs",
         "curr_rev_reqs",
         "open_mask_by_pkg",
-        "open_scored_by_pkg",
         "open_totals_by_pkg",
+        "delta_mask_by_pkg",
+        "deltas_by_pkg",
         "exposed_pkgs",
         "ecos_with_reqs",
         "infeasible_pkgs",
         "min_cost_fail",
+        "p1_fail",
+        "p1_zero_fail",
+        "max_ver",
+        "pinned_at_curr",
+        "_base_comp_cache",
+        "_target_cache",
         "_comp_cache",
         "_shared_comp_cache",
-        "_max_ver_cache",
+        "unit_cost_cache",
+        "pkg_max_key",
     )
 
     def __init__(
@@ -454,12 +465,16 @@ class _DepPlanCtx:
         dep: _Deployment,
         day: int,
         adv_ids: set[str],
-        adv_meta: dict[str, tuple[tuple[str, str], int, int, int, int]],
+        adv_meta: dict[str, tuple[tuple[str, str], int, int, int, int, int]],
+        unit_cost_cache: dict[tuple[tuple[str, str], int], dict[int, tuple[int, int]]],
+        pkg_max_key: dict[tuple[str, str], tuple | None],
     ):
         self.domain = domain_obj
         self.dep = dep
         self.dep_id = dep.deployment_id
         self.day = day
+        self.unit_cost_cache = unit_cost_cache
+        self.pkg_max_key = pkg_max_key
         crit = dep.criticality_on(day)
         gap = dep.next_opportunity_gap(day)
         self.crit = crit
@@ -477,9 +492,14 @@ class _DepPlanCtx:
         self.ecos_with_reqs: set[str] = set()
         self.infeasible_pkgs: set[tuple[str, str]] = set()
         self.min_cost_fail: dict[tuple[str, str], tuple[int, int]] = {}
+        self.p1_fail: dict[tuple[str, str], tuple[int, int]] = {}
+        self.p1_zero_fail: dict[tuple[str, str], tuple[int, int]] = {}
+        self.max_ver: dict[tuple[str, str], tuple] | None = None
+        self.pinned_at_curr: set[tuple[str, str]] = set()
+        self._base_comp_cache: dict[tuple[str, str], tuple[int, list[tuple]]] = {}
+        self._target_cache: dict[tuple[str, str], tuple[int, int, list[tuple]]] = {}
         self._comp_cache: dict[tuple[str, str], tuple[int, int, list[tuple]]] = {}
         self._shared_comp_cache: dict[tuple[str, str], tuple[int, int, list[tuple]]] = {}
-        self._max_ver_cache: dict[tuple[str, str], tuple] = {}
 
         if domain_obj._any_requires:
             eco_has_reqs = domain_obj._eco_has_reqs
@@ -503,18 +523,24 @@ class _DepPlanCtx:
                                     lst.append((w, intro, fixed))
 
         open_mask_by_pkg: dict[tuple[str, str], int] = {}
-        open_scored_by_pkg: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+        open_th: dict[tuple[str, str], int] = {}
+        open_tt: dict[tuple[str, str], int] = {}
+        delta_mask_by_pkg: dict[tuple[str, str], int] = {}
+        deltas_by_pkg: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
         open_exps = domain_obj._open_exposures
         dep_id = self.dep_id
         end = day + gap
 
         for adv_id in adv_ids:
-            pkg_key, bit, sev, exp_mult, eff_mult = adv_meta[adv_id]
+            pkg_key, bit, sev, exp_mult, eff_mult, sla = adv_meta[adv_id]
             fix_by = open_exps[(dep_id, adv_id)].fix_by
             cs = crit * sev
-            today_w = cs * exp_mult * (5 if day > fix_by else 1)
+            is_over = day > fix_by
+            today_w = cs * exp_mult * (5 if is_over else 1)
             if cs == 0:
                 h_score = 0
+                dh = 0
+                dt = 0
             else:
                 first_over = fix_by + 1
                 if first_over <= day:
@@ -524,26 +550,34 @@ class _DepPlanCtx:
                 else:
                     overdue_days = end - first_over
                 h_score = cs * eff_mult * (gap + 4 * overdue_days)
+                new_first_over = day + sla + 1
+                new_od = 0 if new_first_over >= end else (end - new_first_over)
+                dh = cs * eff_mult * 4 * (new_od - overdue_days)
+                dt = -4 * cs * exp_mult if is_over else 0
             prev_mask = open_mask_by_pkg.get(pkg_key)
             if prev_mask is None:
                 open_mask_by_pkg[pkg_key] = bit
-                open_scored_by_pkg[pkg_key] = [(bit, today_w, h_score)]
+                open_th[pkg_key] = h_score
+                open_tt[pkg_key] = today_w
             else:
                 open_mask_by_pkg[pkg_key] = prev_mask | bit
-                open_scored_by_pkg[pkg_key].append((bit, today_w, h_score))
-
-        open_totals_by_pkg: dict[tuple[str, str], tuple[int, int]] = {}
-        for pkg_key, scored in open_scored_by_pkg.items():
-            th = 0
-            tt = 0
-            for _, tw, hs in scored:
-                th += hs
-                tt += tw
-            open_totals_by_pkg[pkg_key] = (th, tt)
+                open_th[pkg_key] += h_score
+                open_tt[pkg_key] += today_w
+            if dh != 0 or dt != 0:
+                dm = delta_mask_by_pkg.get(pkg_key)
+                if dm is None:
+                    delta_mask_by_pkg[pkg_key] = bit
+                    deltas_by_pkg[pkg_key] = [(bit, dh, dt)]
+                else:
+                    delta_mask_by_pkg[pkg_key] = dm | bit
+                    deltas_by_pkg[pkg_key].append((bit, dh, dt))
 
         self.open_mask_by_pkg = open_mask_by_pkg
-        self.open_scored_by_pkg = open_scored_by_pkg
-        self.open_totals_by_pkg = open_totals_by_pkg
+        self.open_totals_by_pkg: dict[tuple[str, str], tuple[int, int]] = {
+            pk: (open_th[pk], open_tt[pk]) for pk in open_mask_by_pkg
+        }
+        self.delta_mask_by_pkg = delta_mask_by_pkg
+        self.deltas_by_pkg = deltas_by_pkg
         self.exposed_pkgs: set[tuple[str, str]] = set(open_mask_by_pkg)
 
     def reqs_of(self, pkg_key: tuple[str, str], ver_key: tuple) -> tuple:
@@ -556,16 +590,6 @@ class _DepPlanCtx:
         fx = self.fixed.get(pkg_key)
         return self.curr[pkg_key] if fx is None else fx[0]
 
-    def max_ver(self, pkg_key: tuple[str, str]) -> tuple:
-        mv = self._max_ver_cache.get(pkg_key)
-        if mv is not None:
-            return mv
-        active_keys = self.domain._get_pkg_masks(pkg_key)[1]
-        cv = self.curr[pkg_key]
-        mv = active_keys[-1] if (active_keys and active_keys[-1] > cv) else cv
-        self._max_ver_cache[pkg_key] = mv
-        return mv
-
     def commit(self, pkg_key: tuple[str, str], ver_key: tuple, ver_str: str) -> None:
         self.fixed[pkg_key] = (ver_key, ver_str)
         self.fixed_gen += 1
@@ -577,32 +601,37 @@ class _DepPlanCtx:
     def eval_mask(self, pkg_key: tuple[str, str], cand_mask: int) -> tuple[int, int, bool]:
         """Return (net_horizon, net_today, closes_open) for upgrading pkg_key to a release with `cand_mask`."""
         curr_open = self.open_mask_by_pkg.get(pkg_key, 0)
-        if curr_open == 0:
-            if cand_mask == 0:
-                return (0, 0, False)
-            advs = self.domain._advisories_by_pkg.get(pkg_key, ())
-            oh, ot = _opened_mask_cost(cand_mask, advs, self.crit, self.gap, self.day)
-            return (-oh, -ot, False)
-
-        closed_mask = curr_open & ~cand_mask
-        closes = closed_mask != 0
         if cand_mask == 0:
+            if curr_open == 0:
+                return (0, 0, False)
             tot_h, tot_t = self.open_totals_by_pkg[pkg_key]
-            return (tot_h, tot_t, closes)
+            return (tot_h, tot_t, True)
 
-        saved_h = 0
-        saved_t = 0
-        if closes:
-            for bit, today_w, h_score in self.open_scored_by_pkg[pkg_key]:
-                if closed_mask & bit:
-                    saved_h += h_score
-                    saved_t += today_w
-        opened_mask = cand_mask & ~curr_open
-        if opened_mask == 0:
-            return (saved_h, saved_t, closes)
-        advs = self.domain._advisories_by_pkg.get(pkg_key, ())
-        oh, ot = _opened_mask_cost(opened_mask, advs, self.crit, self.gap, self.day)
-        return (saved_h - oh, saved_t - ot, closes)
+        uc_key = (pkg_key, self.gap)
+        uc = self.unit_cost_cache.get(uc_key)
+        if uc is None:
+            uc = {}
+            self.unit_cost_cache[uc_key] = uc
+        unit = uc.get(cand_mask)
+        if unit is None:
+            advs = self.domain._advisories_by_pkg.get(pkg_key, ())
+            unit = _opened_mask_cost(cand_mask, advs, 1, self.gap, self.day)
+            uc[cand_mask] = unit
+
+        crit = self.crit
+        if curr_open == 0:
+            return (-crit * unit[0], -crit * unit[1], False)
+
+        tot_h, tot_t = self.open_totals_by_pkg[pkg_key]
+        nh = tot_h - crit * unit[0]
+        nt = tot_t - crit * unit[1]
+        dmask = self.delta_mask_by_pkg.get(pkg_key, 0)
+        if dmask & cand_mask:
+            for b, dh, dt in self.deltas_by_pkg[pkg_key]:
+                if cand_mask & b:
+                    nh += dh
+                    nt += dt
+        return (nh, nt, (curr_open & ~cand_mask) != 0)
 
     def eval_pkg_target(self, pkg_key: tuple[str, str], idx: int) -> tuple[int, int, bool]:
         """Return (net_horizon, net_today, closes_open) for upgrading pkg_key to active index idx."""
@@ -642,11 +671,84 @@ class _DepPlanCtx:
                     return False
         return True
 
+    def _ensure_max_ver(self) -> None:
+        """Compute sound monotonic per-package maximum reachable version in this deployment."""
+        if self.max_ver is not None:
+            return
+        curr = self.curr
+        fixed_map = self.fixed
+        pkg_max_key = self.pkg_max_key
+        ecos_reqs = self.ecos_with_reqs
+        max_ver: dict[tuple[str, str], tuple] = {}
+        active_pkgs: list[tuple[str, str]] = []
+        for pk, cvk in curr.items():
+            fx = fixed_map.get(pk)
+            if fx is not None:
+                max_ver[pk] = fx[0]
+            else:
+                mv = pkg_max_key.get(pk)
+                if mv is not None and mv > cvk:
+                    max_ver[pk] = mv
+                    if pk[0] in ecos_reqs:
+                        active_pkgs.append(pk)
+                else:
+                    max_ver[pk] = cvk
+                    self.pinned_at_curr.add(pk)
+                    self.infeasible_pkgs.add(pk)
+
+        if active_pkgs:
+            get_masks = self.domain._get_pkg_masks
+            pkg_data: dict[tuple[str, str], tuple[list[tuple], list[tuple[int, int]], list[tuple], tuple]] = {}
+            for pk in active_pkgs:
+                _, active_keys, _, _, distinct_newest, _, reqs_list, _, _, _ = get_masks(pk)
+                pkg_data[pk] = (active_keys, distinct_newest, reqs_list, curr[pk])
+            changed = True
+            while changed:
+                changed = False
+                for pk in active_pkgs:
+                    cur_max = max_ver[pk]
+                    active_keys, distinct_newest, reqs_list, cvk = pkg_data[pk]
+                    if cur_max <= cvk:
+                        continue
+                    new_max = cvk
+                    for idx, _ in distinct_newest:
+                        vk = active_keys[idx]
+                        if vk <= cvk:
+                            break
+                        if vk > cur_max:
+                            continue
+                        reqs = reqs_list[idx]
+                        ok = True
+                        if reqs:
+                            for v, intro, fixed in reqs:
+                                cv = curr.get(v)
+                                if cv is None:
+                                    ok = False
+                                    break
+                                fx = fixed_map.get(v)
+                                lo_v = fx[0] if fx is not None else cv
+                                if fixed is not None and lo_v >= fixed:
+                                    ok = False
+                                    break
+                                if intro is not None and max_ver[v] < intro:
+                                    ok = False
+                                    break
+                        if ok:
+                            new_max = vk
+                            break
+                    if new_max < cur_max:
+                        max_ver[pk] = new_max
+                        changed = True
+                        if new_max == cvk:
+                            self.pinned_at_curr.add(pk)
+                            self.infeasible_pkgs.add(pk)
+        self.max_ver = max_ver
+
     def _dedup_cands(
         self,
         pkg_key: tuple[str, str],
         opened_shared: set[tuple[tuple[str, str], tuple]],
-        opened_shared_pkgs: set[tuple[str, str]],
+        opened_shared_idxs: dict[tuple[str, str], list[int]],
         must_close: bool,
         shared_only: bool = False,
     ) -> list[tuple]:
@@ -657,11 +759,13 @@ class _DepPlanCtx:
         equivalence class `(reqs, in_range_masks[idx], is_shared)`, which strictly
         dominates all other releases in that class for single-deployment CSP search.
         """
-        has_shared = pkg_key[0] != "plain" and pkg_key in opened_shared_pkgs
-        if shared_only and not has_shared:
+        if pkg_key in self.pinned_at_curr:
+            return []
+        shared_idxs = opened_shared_idxs.get(pkg_key) if pkg_key[0] != "plain" else None
+        if shared_only and not shared_idxs:
             return []
 
-        active_releases, active_keys, masks, _, distinct_newest, _, reqs_list, in_range_masks = (
+        active_releases, active_keys, masks, _, distinct_newest, _, reqs_list, _, class_ids, _ = (
             self.domain._get_pkg_masks(pkg_key)
         )
         if not active_keys:
@@ -672,19 +776,47 @@ class _DepPlanCtx:
         if first_newer >= len(active_keys):
             return []
 
-        if shared_only:
-            cand_indices = [
-                i
-                for i in range(len(active_keys) - 1, first_newer - 1, -1)
-                if (pkg_key, active_keys[i]) in opened_shared
-            ]
+        max_ver_map = self.max_ver
+        if max_ver_map is not None:
+            mv_p = max_ver_map.get(pkg_key)
+            if mv_p is not None and mv_p <= curr_vk:
+                return []
+            last_idx = len(active_keys) if mv_p is None else bisect_right(active_keys, mv_p)
+            if first_newer >= last_idx:
+                return []
         else:
-            cand_indices = [i for i, _ in distinct_newest if i >= first_newer]
-            if has_shared:
-                idx_set = set(cand_indices)
+            last_idx = len(active_keys)
+
+        fixed_lo = None
+        fixed_hi = None
+        fixed_reqs_on_p = self.fixed_rev_reqs.get(pkg_key)
+        if fixed_reqs_on_p:
+            for _, intro, fixed in fixed_reqs_on_p:
+                if intro is not None and (fixed_lo is None or intro > fixed_lo):
+                    fixed_lo = intro
+                if fixed is not None and (fixed_hi is None or fixed < fixed_hi):
+                    fixed_hi = fixed
+            if fixed_lo is not None and fixed_hi is not None and fixed_lo >= fixed_hi:
+                return []
+            if fixed_lo is not None:
+                lo_idx = bisect_left(active_keys, fixed_lo)
+                if lo_idx > first_newer:
+                    first_newer = lo_idx
+            if fixed_hi is not None:
+                hi_idx = bisect_left(active_keys, fixed_hi)
+                if hi_idx < last_idx:
+                    last_idx = hi_idx
+            if first_newer >= last_idx:
+                return []
+
+        if shared_only:
+            cand_indices = [i for i in shared_idxs if first_newer <= i < last_idx]
+        else:
+            cand_indices = [i for i, _ in distinct_newest if first_newer <= i < last_idx]
+            if shared_idxs:
                 added = False
-                for i in range(len(active_keys) - 1, first_newer - 1, -1):
-                    if i not in idx_set and (pkg_key, active_keys[i]) in opened_shared:
+                for i in shared_idxs:
+                    if first_newer <= i < last_idx and i not in cand_indices:
                         cand_indices.append(i)
                         added = True
                 if added:
@@ -692,114 +824,207 @@ class _DepPlanCtx:
         if not cand_indices:
             return []
 
+        shared_idx_set = set(shared_idxs) if (shared_idxs and not shared_only) else None
         curr_open = self.open_mask_by_pkg.get(pkg_key, 0)
+        tot_h_all, tot_t_all = self.open_totals_by_pkg.get(pkg_key, (0, 0))
         fixed_map = self.fixed
-        fixed_reqs_on_p = self.fixed_rev_reqs.get(pkg_key, ())
+        pinned = self.pinned_at_curr
+        upper_map = max_ver_map if max_ver_map is not None else self.pkg_max_key
+        if must_close:
+            uc_key = (pkg_key, self.gap)
+            uc = self.unit_cost_cache.get(uc_key)
+            if uc is None:
+                uc = {}
+                self.unit_cost_cache[uc_key] = uc
+            advs_pkg = self.domain._advisories_by_pkg.get(pkg_key, ())
+            dmask = self.delta_mask_by_pkg.get(pkg_key, 0)
+            deltas = self.deltas_by_pkg.get(pkg_key) if dmask else None
+            crit = self.crit
+            gap = self.gap
+            day = self.day
 
-        # Constraint+cost equivalence class -> (rank_tuple, cand_tuple).
-        # `done_classes` records classes already won by a clean (cand_mask == 0)
-        # newest release or proven infeasible by `reqs` / `fixed_reqs_on_p`.
-        done_classes: set[tuple] = set()
-        best_by_class: dict[tuple, tuple[tuple[int, int, int, int], tuple]] = {}
+        # Integer constraint+cost equivalence class -> (sort_key, cand_tuple).
+        # Minimizing `sort_key` within a class strictly maximizes (net_h, net_t, -bit_count, idx).
+        done_classes: set[int] = set()
+        best_by_class: dict[int, tuple[tuple, tuple]] = {}
         for idx in cand_indices:
             cand_mask = masks[idx]
             if must_close and (curr_open & ~cand_mask) == 0:
                 continue
             vk, vs = active_releases[idx]
-            reqs = reqs_list[idx]
-            is_shared = shared_only or (has_shared and ((pkg_key, vk) in opened_shared))
-            cls_sig = (reqs, in_range_masks[idx], is_shared)
+            is_shared = shared_only or (shared_idx_set is not None and idx in shared_idx_set)
+            cls_sig = (class_ids[idx] << 1) | (1 if is_shared else 0)
             if cls_sig in done_classes:
                 continue
-            ok = True
-            for v, intro, fixed in reqs:
-                if v not in curr:
-                    ok = False
-                    break
-                fx = fixed_map.get(v)
-                if fx is not None:
-                    fv = fx[0]
-                    if (intro is not None and fv < intro) or (fixed is not None and fv >= fixed):
+            reqs = reqs_list[idx]
+            if reqs:
+                ok = True
+                for v, intro, fixed in reqs:
+                    if v not in curr:
                         ok = False
                         break
-                else:
-                    if fixed is not None and curr[v] >= fixed:
-                        ok = False
-                        break
-                    if intro is not None and self.max_ver(v) < intro:
-                        ok = False
-                        break
-            if not ok:
-                done_classes.add(cls_sig)
-                continue
-            if fixed_reqs_on_p:
-                for _, intro, fixed in fixed_reqs_on_p:
-                    if (intro is not None and vk < intro) or (fixed is not None and vk >= fixed):
-                        ok = False
-                        break
+                    cv = curr[v]
+                    if fixed_map and v in fixed_map:
+                        fv = fixed_map[v][0]
+                        if (intro is not None and fv < intro) or (fixed is not None and fv >= fixed):
+                            ok = False
+                            break
+                    elif pinned and v in pinned:
+                        if (intro is not None and cv < intro) or (fixed is not None and cv >= fixed):
+                            ok = False
+                            break
+                    else:
+                        if fixed is not None and cv >= fixed:
+                            ok = False
+                            break
+                        if intro is not None and cv < intro:
+                            mv = upper_map[v] if v in upper_map else None
+                            if mv is None or mv < intro:
+                                ok = False
+                                break
                 if not ok:
                     done_classes.add(cls_sig)
                     continue
 
             c_cost = 0 if is_shared else 1
-            net_h, net_t, _ = self.eval_mask(pkg_key, cand_mask)
-            rank = (net_h, net_t, -cand_mask.bit_count(), idx)
-            prev = best_by_class.get(cls_sig)
-            if prev is None or rank > prev[0]:
-                best_by_class[cls_sig] = (
-                    rank,
-                    (idx, vk, vs, c_cost, net_h, net_t, cand_mask, reqs),
-                )
-            if cand_mask == 0:
-                done_classes.add(cls_sig)
-
-        out = [entry[1] for entry in best_by_class.values()]
-        if len(out) > 1:
             if must_close:
-                out.sort(key=lambda c: (-c[4], -c[5], c[3], c[6].bit_count(), -c[0]))
+                if cand_mask == 0:
+                    net_h = tot_h_all
+                    net_t = tot_t_all
+                    bc = 0
+                else:
+                    u = uc.get(cand_mask)
+                    if u is None:
+                        u = _opened_mask_cost(cand_mask, advs_pkg, 1, gap, day)
+                        uc[cand_mask] = u
+                    net_h = tot_h_all - crit * u[0]
+                    net_t = tot_t_all - crit * u[1]
+                    if dmask & cand_mask:
+                        for b, dh, dt in deltas:
+                            if cand_mask & b:
+                                net_h += dh
+                                net_t += dt
+                    bc = cand_mask.bit_count()
+                skey = (-net_h, -net_t, c_cost, len(reqs), bc, -idx)
+                prev = best_by_class.get(cls_sig)
+                if prev is None or skey < prev[0]:
+                    best_by_class[cls_sig] = (
+                        skey,
+                        (idx, vk, vs, c_cost, net_h, net_t, cand_mask, reqs),
+                    )
+                if cand_mask == 0:
+                    done_classes.add(cls_sig)
             else:
-                out.sort(key=lambda c: (c[3], -c[4], -c[5], c[6].bit_count(), -c[0]))
-        return out
+                if cand_mask == 0:
+                    skey = (c_cost, len(reqs), 0, -curr_open.bit_count() if curr_open else 0, -idx)
+                    best_by_class[cls_sig] = (
+                        skey,
+                        (idx, vk, vs, c_cost, tot_h_all, tot_t_all, 0, reqs),
+                    )
+                    done_classes.add(cls_sig)
+                else:
+                    opened_bc = (cand_mask & ~curr_open).bit_count() if curr_open else cand_mask.bit_count()
+                    closed_bc = (curr_open & ~cand_mask).bit_count() if curr_open else 0
+                    skey = (c_cost, len(reqs), opened_bc, -closed_bc, -idx)
+                    prev = best_by_class.get(cls_sig)
+                    if prev is None:
+                        best_by_class[cls_sig] = (
+                            skey,
+                            (idx, vk, vs, c_cost, 0, 0, cand_mask, reqs),
+                        )
+                    else:
+                        p_cand = prev[1]
+                        p_mask = p_cand[6]
+                        ph, pt, _ = self.eval_mask(pkg_key, p_mask)
+                        ch, ct, _ = self.eval_mask(pkg_key, cand_mask)
+                        if (ch, ct, -cand_mask.bit_count(), idx) > (ph, pt, -p_mask.bit_count(), p_cand[0]):
+                            best_by_class[cls_sig] = (
+                                skey,
+                                (idx, vk, vs, c_cost, ch, ct, cand_mask, reqs),
+                            )
+
+        if not best_by_class:
+            return []
+        if len(best_by_class) == 1:
+            return [next(iter(best_by_class.values()))[1]]
+        items = list(best_by_class.values())
+        items.sort()
+        return [entry[1] for entry in items]
 
     def get_comp_cands(
         self,
         pk: tuple[str, str],
         opened_shared: set[tuple[tuple[str, str], tuple]],
-        opened_shared_pkgs: set[tuple[str, str]],
+        opened_shared_idxs: dict[tuple[str, str], list[int]],
         shared_pkg_ver: dict[tuple[str, str], int],
     ) -> list[tuple]:
+        if pk in self.pinned_at_curr:
+            return []
+        fgen = self.fixed_gen
+        bc = self._base_comp_cache.get(pk)
+        if bc is None or bc[0] != fgen:
+            base = self._dedup_cands(pk, opened_shared, {}, must_close=False)
+            self._base_comp_cache[pk] = (fgen, base)
+        else:
+            base = bc[1]
+        if pk[0] == "plain" or pk not in opened_shared_idxs:
+            return base
         sv = shared_pkg_ver.get(pk, 0)
         cached = self._comp_cache.get(pk)
-        if cached is not None and cached[0] == self.fixed_gen and cached[1] == sv:
+        if cached is not None and cached[0] == fgen and cached[1] == sv:
             return cached[2]
-        res = self._dedup_cands(pk, opened_shared, opened_shared_pkgs, must_close=False)
-        self._comp_cache[pk] = (self.fixed_gen, sv, res)
+        sh = self.get_shared_comp_cands(pk, opened_shared, opened_shared_idxs, shared_pkg_ver)
+        if not sh:
+            res = base
+        else:
+            sh_ids = {c[0] for c in sh}
+            res = sh + [c for c in base if c[0] not in sh_ids]
+        self._comp_cache[pk] = (fgen, sv, res)
         return res
 
     def get_shared_comp_cands(
         self,
         pk: tuple[str, str],
         opened_shared: set[tuple[tuple[str, str], tuple]],
-        opened_shared_pkgs: set[tuple[str, str]],
+        opened_shared_idxs: dict[tuple[str, str], list[int]],
         shared_pkg_ver: dict[tuple[str, str], int],
     ) -> list[tuple]:
-        if pk[0] == "plain" or pk not in opened_shared_pkgs:
+        if pk[0] == "plain" or pk not in opened_shared_idxs or pk in self.pinned_at_curr:
             return []
         sv = shared_pkg_ver.get(pk, 0)
         cached = self._shared_comp_cache.get(pk)
         if cached is not None and cached[0] == self.fixed_gen and cached[1] == sv:
             return cached[2]
         res = self._dedup_cands(
-            pk, opened_shared, opened_shared_pkgs, must_close=False, shared_only=True
+            pk, opened_shared, opened_shared_idxs, must_close=False, shared_only=True
         )
         self._shared_comp_cache[pk] = (self.fixed_gen, sv, res)
+        return res
+
+    def get_target_cands(
+        self,
+        pk: tuple[str, str],
+        opened_shared: set[tuple[tuple[str, str], tuple]],
+        opened_shared_idxs: dict[tuple[str, str], list[int]],
+        shared_pkg_ver: dict[tuple[str, str], int],
+        shared_only: bool,
+    ) -> list[tuple]:
+        if shared_only:
+            return self._dedup_cands(pk, opened_shared, opened_shared_idxs, must_close=True, shared_only=True)
+        fgen = self.fixed_gen
+        sv = shared_pkg_ver.get(pk, 0) if pk[0] != "plain" else 0
+        cached = self._target_cache.get(pk)
+        if cached is not None and cached[0] == fgen and cached[1] == sv:
+            return cached[2]
+        res = self._dedup_cands(pk, opened_shared, opened_shared_idxs, must_close=True, shared_only=False)
+        self._target_cache[pk] = (fgen, sv, res)
         return res
 
     def solve_upgrade_set(
         self,
         p_target: tuple[str, str],
         opened_shared: set[tuple[tuple[str, str], tuple]],
-        opened_shared_pkgs: set[tuple[str, str]],
+        opened_shared_idxs: dict[tuple[str, str], list[int]],
         shared_pkg_ver: dict[tuple[str, str], int],
         max_cost: int,
         require_positive: bool = False,
@@ -818,18 +1043,202 @@ class _DepPlanCtx:
             or p_target in self.infeasible_pkgs
         ):
             return None
+        if require_positive:
+            pf = self.p1_fail.get(p_target)
+            if pf is not None and pf[0] == self.fixed_gen and min_size >= pf[1]:
+                return None
+            if max_cost == 0:
+                zf = self.p1_zero_fail.get(p_target)
+                if zf is not None and zf[0] == self.fixed_gen and zf[1] == eco_shared_ver:
+                    return None
         fc = self.min_cost_fail.get(p_target)
         if fc is not None and fc[0] == eco_shared_ver and max_cost <= fc[1]:
             return None
         eco = p_target[0]
+        if eco in self.ecos_with_reqs:
+            if self.max_ver is None:
+                self._ensure_max_ver()
+                if p_target in self.infeasible_pkgs:
+                    return None
         shared_only = max_cost == 0
-        if shared_only and (eco == "plain" or p_target not in opened_shared_pkgs):
+        shared_idxs = opened_shared_idxs.get(p_target) if eco != "plain" else None
+        if shared_only and not shared_idxs:
             return None
-        t_cands = self._dedup_cands(
+
+        # O(1) / fast-scan path for single-valid upgrades BEFORE building and
+        # sorting all deduplicated candidates in `_dedup_cands`.
+        active_releases, active_keys, masks, _, distinct_newest, _, reqs_list, _, _, clean_indices = (
+            self.domain._get_pkg_masks(p_target)
+        )
+        if not active_keys:
+            if not shared_only:
+                self.infeasible_pkgs.add(p_target)
+            else:
+                self.min_cost_fail[p_target] = (eco_shared_ver, 0)
+            return None
+        first_newer = bisect_right(active_keys, self.curr[p_target])
+        if first_newer >= len(active_keys):
+            if not shared_only:
+                self.infeasible_pkgs.add(p_target)
+            else:
+                self.min_cost_fail[p_target] = (eco_shared_ver, 0)
+            return None
+        if shared_only and shared_idxs[0] < first_newer:
+            self.min_cost_fail[p_target] = (eco_shared_ver, 0)
+            return None
+
+        if eco not in self.ecos_with_reqs:
+            if min_size > 1:
+                return None
+            if clean_indices and clean_indices[0] >= first_newer:
+                tot_h, tot_t = self.open_totals_by_pkg[p_target]
+                if shared_idxs:
+                    for idx in shared_idxs:
+                        if idx < first_newer:
+                            break
+                        if masks[idx] == 0:
+                            vk, vs = active_releases[idx]
+                            return (0, tot_h, tot_t, {p_target: (idx, vk, vs)})
+                elif not shared_only and max_cost >= 1:
+                    idx = clean_indices[0]
+                    vk, vs = active_releases[idx]
+                    return (1, tot_h, tot_t, {p_target: (idx, vk, vs)})
+        else:
+            if min_size > 1 and require_positive and clean_indices and clean_indices[0] >= first_newer:
+                for idx in clean_indices:
+                    if idx < first_newer:
+                        break
+                    if self.is_single_valid(p_target, active_keys[idx], reqs_list[idx]):
+                        return None
+
+            if min_size == 1:
+                fixed_map = self.fixed
+                curr = self.curr
+                rev_lo = None
+                rev_hi = None
+                rev_curr = self.curr_rev_reqs.get(p_target)
+                if rev_curr:
+                    for w, intro, fixed in rev_curr:
+                        if w not in fixed_map:
+                            if intro is not None and (rev_lo is None or intro > rev_lo):
+                                rev_lo = intro
+                            if fixed is not None and (rev_hi is None or fixed < rev_hi):
+                                rev_hi = fixed
+                rev_fix = self.fixed_rev_reqs.get(p_target)
+                if rev_fix:
+                    for _, intro, fixed in rev_fix:
+                        if intro is not None and (rev_lo is None or intro > rev_lo):
+                            rev_lo = intro
+                        if fixed is not None and (rev_hi is None or fixed < rev_hi):
+                            rev_hi = fixed
+                lo_idx = first_newer
+                if rev_lo is not None:
+                    r_lo = bisect_left(active_keys, rev_lo)
+                    if r_lo > lo_idx:
+                        lo_idx = r_lo
+                hi_idx = len(active_keys) if rev_hi is None else bisect_left(active_keys, rev_hi)
+                if lo_idx < hi_idx:
+                    curr_open = self.open_mask_by_pkg[p_target]
+                    tot_h, tot_t = self.open_totals_by_pkg[p_target]
+                    if shared_idxs:
+                        sv0_best = None
+                        other_shared_max_h = -1
+                        for idx in shared_idxs:
+                            if idx < lo_idx:
+                                break
+                            if idx >= hi_idx:
+                                continue
+                            cand_mask = masks[idx]
+                            if (curr_open & ~cand_mask) == 0:
+                                continue
+                            reqs = reqs_list[idx]
+                            ok = True
+                            if reqs:
+                                for v, intro, fixed in reqs:
+                                    fx = fixed_map.get(v)
+                                    if fx is not None:
+                                        ve = fx[0]
+                                    else:
+                                        ve = curr.get(v)
+                                        if ve is None:
+                                            ok = False
+                                            break
+                                    if (intro is not None and ve < intro) or (fixed is not None and ve >= fixed):
+                                        ok = False
+                                        break
+                            if not ok:
+                                if require_positive:
+                                    if cand_mask == 0:
+                                        other_shared_max_h = tot_h
+                                    elif other_shared_max_h < tot_h:
+                                        oh, _, _ = self.eval_mask(p_target, cand_mask)
+                                        if oh > other_shared_max_h:
+                                            other_shared_max_h = oh
+                                continue
+                            if cand_mask == 0:
+                                vk, vs = active_releases[idx]
+                                return (0, tot_h, tot_t, {p_target: (idx, vk, vs)})
+                            nh, nt, _ = self.eval_mask(p_target, cand_mask)
+                            if require_positive and not (nh > 0 or (nh == 0 and nt >= 0)):
+                                continue
+                            pkey = _priority_key(nh, nt, 0, (1, -idx))
+                            if sv0_best is None or pkey < sv0_best[0]:
+                                sv0_best = (pkey, nh, nt, idx)
+                        if sv0_best is not None and (
+                            not require_positive
+                            or (sv0_best[1] > 0 and sv0_best[1] >= other_shared_max_h)
+                        ):
+                            _, b_nh, b_nt, b_idx = sv0_best
+                            vk, vs = active_releases[b_idx]
+                            return (0, b_nh, b_nt, {p_target: (b_idx, vk, vs)})
+                    elif not shared_only and max_cost >= 1:
+                        sv_best = None
+                        for idx, cand_mask in distinct_newest:
+                            if idx < lo_idx:
+                                break
+                            if idx >= hi_idx or (curr_open & ~cand_mask) == 0:
+                                continue
+                            reqs = reqs_list[idx]
+                            if reqs:
+                                ok = True
+                                for v, intro, fixed in reqs:
+                                    fx = fixed_map.get(v)
+                                    if fx is not None:
+                                        ve = fx[0]
+                                    else:
+                                        ve = curr.get(v)
+                                        if ve is None:
+                                            ok = False
+                                            break
+                                    if (intro is not None and ve < intro) or (fixed is not None and ve >= fixed):
+                                        ok = False
+                                        break
+                                if not ok:
+                                    continue
+                            if cand_mask == 0:
+                                vk, vs = active_releases[idx]
+                                return (1, tot_h, tot_t, {p_target: (idx, vk, vs)})
+                            nh, nt, _ = self.eval_mask(p_target, cand_mask)
+                            if require_positive and not (nh > 0 or (nh == 0 and nt >= 0)):
+                                continue
+                            pkey = _priority_key(nh, nt, 1, (1, -idx))
+                            if sv_best is None or pkey < sv_best[0]:
+                                sv_best = (pkey, nh, nt, idx)
+                        if sv_best is not None:
+                            _, b_nh, b_nt, b_idx = sv_best
+                            if not require_positive or (
+                                b_nh > 0
+                                and (eco == "plain" or not opened_shared_idxs)
+                                and b_nh * 2 >= tot_h
+                            ):
+                                vk, vs = active_releases[b_idx]
+                                return (1, b_nh, b_nt, {p_target: (b_idx, vk, vs)})
+
+        t_cands = self.get_target_cands(
             p_target,
             opened_shared,
-            opened_shared_pkgs,
-            must_close=True,
+            opened_shared_idxs,
+            shared_pkg_ver,
             shared_only=shared_only,
         )
         if not t_cands:
@@ -865,33 +1274,65 @@ class _DepPlanCtx:
 
         curr = self.curr
         fixed_map = self.fixed
+        pinned = self.pinned_at_curr
         curr_rev_reqs = self.curr_rev_reqs
-        eco_unfixed = sum(1 for pk in curr if pk[0] == eco and pk not in fixed_map)
+        eco_unfixed = sum(1 for pk in curr if pk[0] == eco and pk not in fixed_map and pk not in pinned)
         max_b = min(max_cost, eco_unfixed)
         if max_b < 0:
             return None
+
+        cand_node_limit = _CSP_CAND_NODES_P1 if require_positive else _CSP_CAND_NODES_P2
+        total_node_limit = _CSP_TOTAL_NODES_P1 if require_positive else _CSP_TOTAL_NODES_P2
 
         dead_t_indices: set[int] = set()
         solved_masks: set[int] = set()
         best = None  # (priority_key, cost, net_h, net_t, assign_dict)
         total_nodes = [0]
-        hit_limit = [False]
+        any_hit_limit = [False]
         any_valid_any_size = False
 
         # O(1) handling of single-valid target candidates without invoking DFS.
-        for t_i, cand in enumerate(t_cands):
-            idx, vk, vs, c_cost, net_h, net_t, cand_mask, reqs = cand
-            if self.is_single_valid(p_target, vk, reqs):
-                dead_t_indices.add(t_i)
-                any_valid_any_size = True
-                if min_size > 1 or c_cost > max_b:
+        sv_rev_lo = None
+        sv_rev_hi = None
+        rev_curr_t = curr_rev_reqs.get(p_target)
+        if rev_curr_t:
+            for w, intro, fixed in rev_curr_t:
+                if w not in fixed_map:
+                    if intro is not None and (sv_rev_lo is None or intro > sv_rev_lo):
+                        sv_rev_lo = intro
+                    if fixed is not None and (sv_rev_hi is None or fixed < sv_rev_hi):
+                        sv_rev_hi = fixed
+        rev_fix_t = self.fixed_rev_reqs.get(p_target)
+        if rev_fix_t:
+            for _, intro, fixed in rev_fix_t:
+                if intro is not None and (sv_rev_lo is None or intro > sv_rev_lo):
+                    sv_rev_lo = intro
+                if fixed is not None and (sv_rev_hi is None or fixed < sv_rev_hi):
+                    sv_rev_hi = fixed
+        if sv_rev_lo is None or sv_rev_hi is None or sv_rev_lo < sv_rev_hi:
+            for t_i, cand in enumerate(t_cands):
+                idx, vk, vs, c_cost, net_h, net_t, cand_mask, reqs = cand
+                if (sv_rev_lo is not None and vk < sv_rev_lo) or (sv_rev_hi is not None and vk >= sv_rev_hi):
                     continue
-                if require_positive and not (net_h > 0 or (net_h == 0 and net_t >= 0)):
-                    continue
-                solved_masks.add(cand_mask)
-                pkey = _priority_key(net_h, net_t, c_cost, (1, -idx))
-                if best is None or pkey < best[0]:
-                    best = (pkey, c_cost, net_h, net_t, {p_target: (idx, vk, vs)})
+                ok = True
+                if reqs:
+                    for v, intro, fixed in reqs:
+                        fx = fixed_map.get(v)
+                        ve = fx[0] if fx is not None else curr.get(v)
+                        if ve is None or (intro is not None and ve < intro) or (fixed is not None and ve >= fixed):
+                            ok = False
+                            break
+                if ok:
+                    dead_t_indices.add(t_i)
+                    any_valid_any_size = True
+                    if min_size > 1 or c_cost > max_b:
+                        continue
+                    if require_positive and not (net_h > 0 or (net_h == 0 and net_t >= 0)):
+                        continue
+                    solved_masks.add(cand_mask)
+                    pkey = _priority_key(net_h, net_t, c_cost, (1, -idx))
+                    if best is None or pkey < best[0]:
+                        best = (pkey, c_cost, net_h, net_t, {p_target: (idx, vk, vs)})
 
         if best is not None and (not require_positive or 0 in solved_masks):
             return (best[1], best[2], best[3], best[4])
@@ -903,16 +1344,78 @@ class _DepPlanCtx:
                         self.infeasible_pkgs.add(p_target)
                     else:
                         self.min_cost_fail[p_target] = (eco_shared_ver, 0)
+                elif require_positive:
+                    if not shared_only and max_cost >= eco_unfixed:
+                        prev_pf = self.p1_fail.get(p_target)
+                        if prev_pf is None or prev_pf[0] != self.fixed_gen or min_size < prev_pf[1]:
+                            self.p1_fail[p_target] = (self.fixed_gen, min_size)
+                    elif shared_only:
+                        self.p1_zero_fail[p_target] = (self.fixed_gen, eco_shared_ver)
                 return None
             return (best[1], best[2], best[3], best[4])
 
-        def score_assign(assign: dict[tuple[str, str], tuple[int, tuple, str]]) -> tuple[int, int]:
-            th = 0
-            tt = 0
+        # Every remaining live candidate requires at least 1 companion (size >= 2).
+        if eco == "plain" or not opened_shared_idxs:
+            min_budget = 2
+        else:
+            min_budget = min(c[3] for i, c in enumerate(t_cands) if i not in dead_t_indices)
+
+        def can_any_live_beat(next_b: int) -> bool:
+            if best is None:
+                return True
+            if not require_positive or 0 in solved_masks:
+                return False
+            best_cost, best_net_h = best[1], best[2]
+            if best_cost == 0:
+                if next_b > 0:
+                    return False
+                for t_i, c in enumerate(t_cands):
+                    if t_i not in dead_t_indices and c[6] not in solved_masks and c[3] == 0:
+                        if best_net_h <= 0 or c[4] > best_net_h:
+                            return True
+                return False
+            if best_net_h <= 0:
+                return True
+            for t_i, c in enumerate(t_cands):
+                if t_i not in dead_t_indices and c[6] not in solved_masks:
+                    eff_c = next_b if next_b > c[3] else c[3]
+                    if c[4] * best_cost > best_net_h * eff_c:
+                        return True
+            return False
+
+        if max_b < min_budget or (best is not None and not can_any_live_beat(min_budget)):
+            if best is None:
+                if not any_valid_any_size:
+                    prev_fc = self.min_cost_fail.get(p_target)
+                    if prev_fc is None or prev_fc[0] != eco_shared_ver or max_cost > prev_fc[1]:
+                        self.min_cost_fail[p_target] = (eco_shared_ver, max_cost)
+                return None
+            return (best[1], best[2], best[3], best[4])
+
+        pkg_mask_cache = self.domain._pkg_mask_cache
+        open_totals = self.open_totals_by_pkg
+        eval_mask = self.eval_mask
+
+        def score_assign(
+            assign: dict[tuple[str, str], tuple[int, tuple, str]],
+            t_nh: int,
+            t_nt: int,
+        ) -> tuple[int, int]:
+            th = t_nh
+            tt = t_nt
             for pk, (a_idx, _, _) in assign.items():
-                nh, nt, _ = self.eval_pkg_target(pk, a_idx)
-                th += nh
-                tt += nt
+                if pk == p_target:
+                    continue
+                cm = pkg_mask_cache[pk][2][a_idx]
+                if cm == 0:
+                    if pk in open_totals:
+                        nh, nt = open_totals[pk]
+                        th += nh
+                        tt += nt
+                else:
+                    nh, nt, _ = eval_mask(pk, cm)
+                    th += nh
+                    tt += nt
             return (th, tt)
 
         def dfs(
@@ -924,9 +1427,11 @@ class _DepPlanCtx:
             budget: int,
             pruned_budget: list[bool],
             branched: list[bool],
+            cand_nodes: list[int],
+            cand_hit_limit: list[bool],
         ) -> tuple[int, dict[tuple[str, str], tuple[int, tuple, str]]] | None:
             added_here: list[tuple[str, str]] = []
-            forced = set(pending_forced)
+            forced = set(pending_forced) if pending_forced else set()
             cur_frontier = frontier
             cur_cost = used_cost
 
@@ -937,8 +1442,10 @@ class _DepPlanCtx:
 
             while True:
                 total_nodes[0] += 1
-                if total_nodes[0] > _CSP_NODE_LIMIT:
-                    hit_limit[0] = True
+                cand_nodes[0] += 1
+                if cand_nodes[0] > cand_node_limit or total_nodes[0] > total_node_limit:
+                    cand_hit_limit[0] = True
+                    any_hit_limit[0] = True
                     undo()
                     return None
 
@@ -956,6 +1463,11 @@ class _DepPlanCtx:
                             if (intro is not None and v_vk < intro) or (fixed is not None and v_vk >= fixed):
                                 undo()
                                 return None
+                        elif v in pinned:
+                            v_vk = curr[v]
+                            if (intro is not None and v_vk < intro) or (fixed is not None and v_vk >= fixed):
+                                undo()
+                                return None
                         else:
                             v_vk = curr[v]
                             if (intro is not None and v_vk < intro) or (fixed is not None and v_vk >= fixed):
@@ -965,6 +1477,9 @@ class _DepPlanCtx:
                         for w, intro, fixed in rev_u:
                             if w not in assign and w not in fixed_map:
                                 if (intro is not None and u_vk < intro) or (fixed is not None and u_vk >= fixed):
+                                    if w in pinned:
+                                        undo()
+                                        return None
                                     forced.add(w)
 
                 if forced:
@@ -975,7 +1490,7 @@ class _DepPlanCtx:
                     return (cur_cost, res_assign)
 
                 rem = budget - cur_cost
-                if not opened_shared_pkgs:
+                if not opened_shared_idxs:
                     if len(forced) > rem:
                         pruned_budget[0] = True
                         undo()
@@ -983,7 +1498,7 @@ class _DepPlanCtx:
                 else:
                     cheap_lb = 0
                     for p in forced:
-                        if p not in opened_shared_pkgs:
+                        if p not in opened_shared_idxs:
                             cheap_lb += 1
                     if cheap_lb > rem:
                         pruned_budget[0] = True
@@ -993,51 +1508,69 @@ class _DepPlanCtx:
                 compat: dict[tuple[str, str], list[tuple]] = {}
                 lb = 0
                 units: list[tuple[tuple[str, str], tuple]] = []
+                best_p = None
+                best_len = 1_000_000
+                single_reqs = assign_reqs[p_target] if len(assign_reqs) == 1 else None
                 for p in forced:
                     if rem == 0:
-                        p_all = self.get_shared_comp_cands(p, opened_shared, opened_shared_pkgs, shared_pkg_ver)
+                        p_all = self.get_shared_comp_cands(p, opened_shared, opened_shared_idxs, shared_pkg_ver)
                         if not p_all:
-                            if self.get_comp_cands(p, opened_shared, opened_shared_pkgs, shared_pkg_ver):
+                            if p not in pinned:
                                 pruned_budget[0] = True
                             undo()
                             return None
                     else:
-                        p_all = self.get_comp_cands(p, opened_shared, opened_shared_pkgs, shared_pkg_ver)
+                        p_all = self.get_comp_cands(p, opened_shared, opened_shared_idxs, shared_pkg_ver)
                         if not p_all:
                             undo()
                             return None
-                    inc_reqs: list[tuple[tuple | None, tuple | None]] = []
-                    for u_reqs in assign_reqs.values():
-                        for v, intro, fixed in u_reqs:
+                    req_lo = None
+                    req_hi = None
+                    if single_reqs is not None:
+                        for v, intro, fixed in single_reqs:
                             if v == p:
-                                inc_reqs.append((intro, fixed))
+                                if intro is not None and (req_lo is None or intro > req_lo):
+                                    req_lo = intro
+                                if fixed is not None and (req_hi is None or fixed < req_hi):
+                                    req_hi = fixed
+                    else:
+                        for u_reqs in assign_reqs.values():
+                            for v, intro, fixed in u_reqs:
+                                if v == p:
+                                    if intro is not None and (req_lo is None or intro > req_lo):
+                                        req_lo = intro
+                                    if fixed is not None and (req_hi is None or fixed < req_hi):
+                                        req_hi = fixed
+                    if req_lo is not None and req_hi is not None and req_lo >= req_hi:
+                        undo()
+                        return None
                     p_compat: list[tuple] = []
                     min_c = 2
                     any_struct = False
                     for cand in p_all:
                         _, vk, _, c_cost, _, _, _, c_reqs = cand
-                        ok = True
-                        for intro, fixed in inc_reqs:
-                            if (intro is not None and vk < intro) or (fixed is not None and vk >= fixed):
-                                ok = False
-                                break
-                        if not ok:
+                        if (req_lo is not None and vk < req_lo) or (req_hi is not None and vk >= req_hi):
                             continue
-                        for v, intro, fixed in c_reqs:
-                            if v in assign:
-                                av = assign[v][1]
-                                if (intro is not None and av < intro) or (fixed is not None and av >= fixed):
-                                    ok = False
-                                    break
-                        if not ok:
-                            continue
+                        if c_reqs:
+                            ok = True
+                            for v, intro, fixed in c_reqs:
+                                if v in assign:
+                                    av = assign[v][1]
+                                    if (intro is not None and av < intro) or (fixed is not None and av >= fixed):
+                                        ok = False
+                                        break
+                            if not ok:
+                                continue
                         any_struct = True
                         if c_cost <= rem:
                             p_compat.append(cand)
                             if c_cost < min_c:
                                 min_c = c_cost
+                            if require_positive and len(p_compat) >= 6:
+                                break
                         else:
                             pruned_budget[0] = True
+                            break
                     if not p_compat:
                         if any_struct or rem == 0:
                             pruned_budget[0] = True
@@ -1045,8 +1578,12 @@ class _DepPlanCtx:
                         return None
                     compat[p] = p_compat
                     lb += min_c
-                    if len(p_compat) == 1:
+                    plen = len(p_compat)
+                    if plen == 1:
                         units.append((p, p_compat[0]))
+                    elif plen < best_len or (plen == best_len and (best_p is None or p < best_p)):
+                        best_len = plen
+                        best_p = p
 
                 if lb > rem:
                     pruned_budget[0] = True
@@ -1071,7 +1608,7 @@ class _DepPlanCtx:
 
                 # True branching: every forced variable has >= 2 compatible candidates.
                 branched[0] = True
-                p_next = min(forced, key=lambda p: (len(compat[p]), p))
+                p_next = best_p
                 next_pending = forced - {p_next}
                 for cand in compat[p_next]:
                     c_idx, c_vk, c_vs, c_cost, _, _, _, c_reqs = cand
@@ -1086,35 +1623,55 @@ class _DepPlanCtx:
                         budget,
                         pruned_budget,
                         branched,
+                        cand_nodes,
+                        cand_hit_limit,
                     )
                     del assign[p_next]
                     del assign_reqs[p_next]
                     if res is not None:
                         undo()
                         return res
-                    if hit_limit[0]:
+                    if cand_hit_limit[0]:
                         undo()
                         return None
                 undo()
                 return None
 
-        def run_budget(budget: int) -> tuple[bool, int | None]:
+        def run_budget(budget: int, lb_cost: int) -> tuple[bool, int | None]:
             """Run DFS across live `t_cands` at `budget`; return (any_live, min_found_cost)."""
             nonlocal best, any_valid_any_size
             live = False
             min_found: int | None = None
-            budget_solved: set[int] = set()
+            found_valid = 0
             for t_i, cand in enumerate(t_cands):
                 if t_i in dead_t_indices:
                     continue
-                idx, vk, vs, c_cost, cand_net_h, _, cand_mask, reqs = cand
+                idx, vk, vs, c_cost, cand_net_h, cand_net_t, cand_mask, reqs = cand
                 if cand_mask in solved_masks:
                     continue
                 if c_cost > budget:
                     live = True
                     continue
+                if require_positive and best is not None:
+                    best_cost, best_net_h = best[1], best[2]
+                    if best_cost == 0:
+                        if lb_cost > 0 or (best_net_h > 0 and cand_net_h <= best_net_h):
+                            break
+                        if c_cost > 0:
+                            continue
+                    elif best_net_h > 0:
+                        if cand_net_h * best_cost <= best_net_h * lb_cost:
+                            break
+                        if c_cost > lb_cost and cand_net_h * best_cost <= best_net_h * c_cost:
+                            continue
+                if total_nodes[0] >= total_node_limit:
+                    any_hit_limit[0] = True
+                    live = True
+                    break
                 pruned_budget = [False]
                 branched = [False]
+                cand_nodes = [0]
+                cand_hit_limit = [False]
                 res = dfs(
                     {p_target: (idx, vk, vs)},
                     {p_target: reqs},
@@ -1124,9 +1681,14 @@ class _DepPlanCtx:
                     budget,
                     pruned_budget,
                     branched,
+                    cand_nodes,
+                    cand_hit_limit,
                 )
-                if hit_limit[0]:
-                    break
+                if cand_hit_limit[0]:
+                    live = True
+                    if total_nodes[0] >= total_node_limit:
+                        break
+                    continue
                 if res is None:
                     if not pruned_budget[0]:
                         dead_t_indices.add(t_i)
@@ -1144,55 +1706,82 @@ class _DepPlanCtx:
                     continue
                 if min_found is None or actual_cost < min_found:
                     min_found = actual_cost
-                net_h, net_t = score_assign(assign)
+                net_h, net_t = score_assign(assign, cand_net_h, cand_net_t)
                 if require_positive and not (net_h > 0 or (net_h == 0 and net_t >= 0)):
                     continue
-                if (is_unique or actual_cost <= min_budget) and (net_h >= cand_net_h or not require_positive):
-                    budget_solved.add(cand_mask)
+                if (is_unique or actual_cost <= lb_cost) and (net_h >= cand_net_h or not require_positive):
+                    solved_masks.add(cand_mask)
                 pkey = _priority_key(net_h, net_t, actual_cost, (len(assign), -idx))
                 if best is None or pkey < best[0]:
                     best = (pkey, actual_cost, net_h, net_t, assign)
-            solved_masks.update(budget_solved)
+                found_valid += 1
+                if not require_positive:
+                    if found_valid >= 2 or actual_cost <= min_budget:
+                        break
+                else:
+                    if (
+                        (cand_mask == 0 and actual_cost == 0 and net_h >= cand_net_h)
+                        or (best[1] == 0 and found_valid >= 2)
+                        or found_valid >= 3
+                    ):
+                        break
             return (live, min_found)
 
-        # Every remaining live candidate requires at least 1 companion (size >= 2).
-        if eco == "plain" or not opened_shared_pkgs:
-            min_budget = 2
-        else:
-            min_budget = min(c[3] for i, c in enumerate(t_cands) if i not in dead_t_indices)
-
-        if max_b < min_budget:
-            if best is None:
-                if not any_valid_any_size:
-                    prev_fc = self.min_cost_fail.get(p_target)
-                    if prev_fc is None or prev_fc[0] != eco_shared_ver or max_cost > prev_fc[1]:
-                        self.min_cost_fail[p_target] = (eco_shared_ver, max_cost)
-                return None
-            return (best[1], best[2], best[3], best[4])
-
-        # Exact minimal-cost search: solve at max_b first (fails fast in 1 pass when
-        # infeasible within max_b, and finishes in 1 pass for unique forced closures),
-        # then tighten downward from found_c - 1 only if branching candidates remain.
+        # Small budgets first (exact minimum-cost search with aggressive budget pruning),
+        # followed by a single max_b jump for deep forced chains or fast infeasibility.
+        up_max = min(max_b, max(2, min_budget + 1))
         any_live = True
-        hi = max_b
-        while hi >= min_budget and not hit_limit[0]:
-            any_live, found_c = run_budget(hi)
-            if hit_limit[0] or found_c is None:
+        b = min_budget
+        stopped_early = False
+        while b <= up_max and total_nodes[0] < total_node_limit:
+            lb_c = min_budget if any_hit_limit[0] else b
+            any_live, _ = run_budget(b, lb_c)
+            if not any_live or len(dead_t_indices) == len(t_cands):
+                stopped_early = True
                 break
-            if found_c <= min_budget or len(dead_t_indices) == len(t_cands):
+            if best is not None and not any_hit_limit[0] and not can_any_live_beat(b + 1):
+                stopped_early = True
                 break
-            if best is not None and (not require_positive or 0 in solved_masks):
+            if best is not None and not require_positive:
+                stopped_early = True
                 break
-            hi = found_c - 1
+            b += 1
+
+        if (
+            not stopped_early
+            and max_b > up_max
+            and any_live
+            and len(dead_t_indices) < len(t_cands)
+            and total_nodes[0] < total_node_limit
+            and (best is None or any_hit_limit[0] or can_any_live_beat(up_max + 1))
+        ):
+            hi = max_b
+            while hi > up_max and total_nodes[0] < total_node_limit:
+                lb_c = min_budget if any_hit_limit[0] else (up_max + 1)
+                any_live, found_c = run_budget(hi, lb_c)
+                if found_c is None or found_c <= up_max + 1 or len(dead_t_indices) == len(t_cands):
+                    break
+                if best is not None and (not require_positive or 0 in solved_masks):
+                    break
+                if best is not None and not any_hit_limit[0] and not can_any_live_beat(up_max + 1):
+                    break
+                hi = found_c - 1
 
         if best is None:
-            if not any_valid_any_size and not hit_limit[0]:
+            if not any_valid_any_size and not any_hit_limit[0]:
                 if not any_live and not shared_only:
                     self.infeasible_pkgs.add(p_target)
                 else:
                     prev_fc = self.min_cost_fail.get(p_target)
                     if prev_fc is None or prev_fc[0] != eco_shared_ver or max_cost > prev_fc[1]:
                         self.min_cost_fail[p_target] = (eco_shared_ver, max_cost)
+            if require_positive:
+                if not shared_only and max_cost >= eco_unfixed:
+                    prev_pf = self.p1_fail.get(p_target)
+                    if prev_pf is None or prev_pf[0] != self.fixed_gen or min_size < prev_pf[1]:
+                        self.p1_fail[p_target] = (self.fixed_gen, min_size)
+                elif shared_only:
+                    self.p1_zero_fail[p_target] = (self.fixed_gen, eco_shared_ver)
             return None
         return (best[1], best[2], best[3], best[4])
 
@@ -1599,15 +2188,27 @@ class Domain:
         max_clean_idx = -1
         seen_sigs: set[tuple] = set()
         distinct_newest: list[tuple[int, int]] = []
+        clean_indices: list[int] = []
+        class_id_map: dict[tuple, int] = {}
+        class_ids = [0] * n
         for i in range(n - 1, -1, -1):
             m = masks[i]
             rq = reqs_list[i]
+            irm = in_range_masks[i]
             if m == 0 and max_clean_idx == -1 and not rq:
                 max_clean_idx = i
-            sig = (m, rq, in_range_masks[i])
+            ckey = (rq, irm)
+            cid = class_id_map.get(ckey)
+            if cid is None:
+                cid = len(class_id_map)
+                class_id_map[ckey] = cid
+            class_ids[i] = cid
+            sig = (m, cid)
             if sig not in seen_sigs:
                 seen_sigs.add(sig)
                 distinct_newest.append((i, m))
+                if m == 0:
+                    clean_indices.append(i)
 
         result = (
             active_releases,
@@ -1618,6 +2219,8 @@ class Domain:
             adv_index,
             reqs_list,
             in_range_masks,
+            class_ids,
+            clean_indices,
         )
         self._pkg_mask_cache[pkg_key] = result
         return result
@@ -1632,7 +2235,7 @@ class Domain:
         if slots > 0:
             dow = day % 7
             # Precompute per-advisory metadata once across the fleet (<= 600 advisories).
-            adv_meta: dict[str, tuple[tuple[str, str], int, int, int, int]] = {}
+            adv_meta: dict[str, tuple[tuple[str, str], int, int, int, int, int]] = {}
             for pkg_key, advs in self._advisories_by_pkg.items():
                 if not advs:
                     continue
@@ -1647,7 +2250,13 @@ class Domain:
                         adv.severity,
                         10 if is_exp else 1,
                         10_000 if is_exp else (1_000 + adv.likelihood),
+                        _sla_days(adv.severity),
                     )
+            pkg_max_key: dict[tuple[str, str], tuple | None] = {}
+            for pkg_key in self._pkg_releases:
+                ak = self._get_pkg_masks(pkg_key)[1]
+                pkg_max_key[pkg_key] = ak[-1] if ak else None
+            unit_cost_cache: dict[tuple[tuple[str, str], int], dict[int, tuple[int, int]]] = {}
             ctxs: dict[str, _DepPlanCtx] = {}
             non_plain_deps_by_pkg: dict[tuple[str, str], list[str]] = {}
             for dep_id, adv_ids in self._dep_exposures.items():
@@ -1656,7 +2265,7 @@ class Domain:
                 dep = self._deployments[dep_id]
                 if dow not in dep.window_set or dep.is_frozen(day):
                     continue
-                ctx = _DepPlanCtx(self, dep, day, adv_ids, adv_meta)
+                ctx = _DepPlanCtx(self, dep, day, adv_ids, adv_meta, unit_cost_cache, pkg_max_key)
                 ctxs[dep_id] = ctx
                 for pkg_key in ctx.exposed_pkgs:
                     if pkg_key[0] != "plain":
@@ -1668,75 +2277,314 @@ class Domain:
 
             used_slots = 0
             opened_shared: set[tuple[tuple[str, str], tuple]] = set()
-            opened_shared_pkgs: set[tuple[str, str]] = set()
+            opened_shared_idxs: dict[tuple[str, str], list[int]] = {}
             shared_pkg_ver: dict[tuple[str, str], int] = {}
             eco_shared_ver: dict[str, int] = {}
             dep_gen: dict[str, int] = {dep_id: 0 for dep_id in ctxs}
-            pkg_gen: dict[tuple[str, str], int] = {pk: 0 for pk in non_plain_deps_by_pkg}
+            lazy_queued_gen: dict[tuple[str, tuple[str, str], int], int] = {}
+
+            def record_opened_shared(pk: tuple[str, str], a_idx: int, vk: tuple) -> None:
+                opened_shared.add((pk, vk))
+                lst = opened_shared_idxs.get(pk)
+                if lst is None:
+                    opened_shared_idxs[pk] = [a_idx]
+                else:
+                    lst.append(a_idx)
+                    lst.sort(reverse=True)
+                shared_pkg_ver[pk] = shared_pkg_ver.get(pk, 0) + 1
+                eco_shared_ver[pk[0]] = eco_shared_ver.get(pk[0], 0) + 1
 
             # Min-heap of candidate actions ordered by _priority_key.
             # Payload variants:
-            #   ("shared", pkg_key, idx, ver_key, ver_str, gen, members)
+            #   ("shared", pkg_key, idx, ver_key, ver_str, members)
             #   ("lazy_set", dep_id, p_target, min_size)
             #   ("set", dep_id, p_target, d_gen, cost, assign)
             heap: list[tuple] = []
 
-            def push_non_plain_pkg(pkg_key: tuple[str, str], gen: int) -> None:
-                dep_ids = [d for d in non_plain_deps_by_pkg.get(pkg_key, ()) if pkg_key not in ctxs[d].fixed]
+            dep_order = sorted(ctxs)
+            dep_bit_by_id = {d: 1 << i for i, d in enumerate(dep_order)}
+            dep_ctx_by_idx = [ctxs[d] for d in dep_order]
+            dep_crit = [c.crit for c in dep_ctx_by_idx]
+            dep_gap = [c.gap for c in dep_ctx_by_idx]
+            dep_ver_index: dict[tuple[str, str], tuple[list[tuple], list[int]]] = {}
+            if self._any_requires and non_plain_deps_by_pkg:
+                ver_entries: dict[tuple[str, str], list[tuple[tuple, int]]] = {}
+                for i, dep_id in enumerate(dep_order):
+                    bit = 1 << i
+                    for pk, vk in dep_ctx_by_idx[i].curr.items():
+                        if pk[0] != "plain":
+                            lst = ver_entries.get(pk)
+                            if lst is None:
+                                ver_entries[pk] = [(vk, bit)]
+                            else:
+                                lst.append((vk, bit))
+                for pk, lst in ver_entries.items():
+                    lst.sort()
+                    keys = [k for k, _ in lst]
+                    pref = [0] * (len(lst) + 1)
+                    acc = 0
+                    for j, (_, b) in enumerate(lst):
+                        acc |= b
+                        pref[j + 1] = acc
+                    dep_ver_index[pk] = (keys, pref)
+
+            def seed_non_plain_pkg(pkg_key: tuple[str, str]) -> None:
+                dep_ids = non_plain_deps_by_pkg.get(pkg_key)
                 if not dep_ids:
                     return
-                active_releases, active_keys, masks, _, distinct_newest, _, reqs_list, _ = self._get_pkg_masks(pkg_key)
-                if not active_keys:
+                active_releases, active_keys, _, _, distinct_newest, _, reqs_list, _, _, _ = (
+                    self._get_pkg_masks(pkg_key)
+                )
+                n_rel = len(active_keys)
+                if not n_rel:
                     return
-                idxs = [i for i, _ in distinct_newest]
-                if pkg_key in opened_shared_pkgs:
-                    idx_set = set(idxs)
-                    for i, (vk, _) in enumerate(active_releases):
-                        if (pkg_key, vk) in opened_shared and i not in idx_set:
-                            idxs.append(i)
                 eco, pkg = pkg_key
-                for idx in idxs:
-                    vk, vs = active_releases[idx]
+                eco_has_reqs = eco in self._eco_has_reqs
+                advs_pkg = self._advisories_by_pkg.get(pkg_key, ())
+                diff_bits = [0] * (n_rel + 1)
+                n_deps = len(dep_order)
+                open_masks = [0] * n_deps
+                open_th = [0] * n_deps
+                open_tt = [0] * n_deps
+                delta_masks = [0] * n_deps
+                dep_deltas: list[list[tuple[int, int, int]] | None] = [None] * n_deps
+                any_dep = False
+                any_deltas = False
+                single_gap = -1
+                same_gap = True
+                for d in dep_ids:
+                    ctx = ctxs[d]
+                    lo_idx = bisect_right(active_keys, ctx.curr[pkg_key])
+                    if lo_idx >= n_rel:
+                        continue
+                    hi_idx = n_rel
+                    if eco_has_reqs:
+                        rev_curr = ctx.curr_rev_reqs.get(pkg_key)
+                        if rev_curr:
+                            rev_lo = None
+                            rev_hi = None
+                            for _, intro, fixed in rev_curr:
+                                if intro is not None and (rev_lo is None or intro > rev_lo):
+                                    rev_lo = intro
+                                if fixed is not None and (rev_hi is None or fixed < rev_hi):
+                                    rev_hi = fixed
+                            if rev_lo is not None:
+                                r_lo = bisect_left(active_keys, rev_lo)
+                                if r_lo > lo_idx:
+                                    lo_idx = r_lo
+                            if rev_hi is not None:
+                                r_hi = bisect_left(active_keys, rev_hi)
+                                if r_hi < hi_idx:
+                                    hi_idx = r_hi
+                    if lo_idx < hi_idx:
+                        bit = dep_bit_by_id[d]
+                        d_i = bit.bit_length() - 1
+                        open_masks[d_i] = ctx.open_mask_by_pkg[pkg_key]
+                        th_d, tt_d = ctx.open_totals_by_pkg[pkg_key]
+                        open_th[d_i] = th_d
+                        open_tt[d_i] = tt_d
+                        dm = ctx.delta_mask_by_pkg.get(pkg_key, 0)
+                        if dm:
+                            delta_masks[d_i] = dm
+                            dep_deltas[d_i] = ctx.deltas_by_pkg[pkg_key]
+                            any_deltas = True
+                        g = ctx.gap
+                        if single_gap < 0:
+                            single_gap = g
+                        elif g != single_gap:
+                            same_gap = False
+                        diff_bits[lo_idx] ^= bit
+                        diff_bits[hi_idx] ^= bit
+                        any_dep = True
+                if not any_dep:
+                    return
+                range_mask = [0] * n_rel
+                cur_bits = 0
+                for i in range(n_rel):
+                    cur_bits ^= diff_bits[i]
+                    range_mask[i] = cur_bits
+
+                uc_single = None
+                if same_gap:
+                    uc_key = (pkg_key, single_gap)
+                    uc_single = unit_cost_cache.get(uc_key)
+                    if uc_single is None:
+                        uc_single = {}
+                        unit_cost_cache[uc_key] = uc_single
+
+                req_mask_cache: dict[tuple, int] = {}
+                for idx, cand_mask in distinct_newest:
+                    valid_bits = range_mask[idx]
+                    if not valid_bits:
+                        continue
                     reqs = reqs_list[idx]
-                    cand_mask = masks[idx]
+                    if reqs:
+                        for req in reqs:
+                            rm = req_mask_cache.get(req)
+                            if rm is None:
+                                v, intro, fixed = req
+                                vi = dep_ver_index.get(v)
+                                if vi is None:
+                                    rm = 0
+                                else:
+                                    v_keys, v_pref = vi
+                                    lo = 0 if intro is None else bisect_left(v_keys, intro)
+                                    hi = len(v_keys) if fixed is None else bisect_left(v_keys, fixed)
+                                    rm = (v_pref[hi] ^ v_pref[lo]) if lo < hi else 0
+                                req_mask_cache[req] = rm
+                            valid_bits &= rm
+                            if not valid_bits:
+                                break
+                        if not valid_bits:
+                            continue
                     tot_h = 0
                     tot_t = 0
                     members: list[str] = []
-                    for dep_id in dep_ids:
-                        ctx = ctxs[dep_id]
-                        if vk <= ctx.curr[pkg_key]:
-                            continue
-                        if not ctx.is_single_valid(pkg_key, vk, reqs):
-                            continue
-                        nh, nt, closes = ctx.eval_mask(pkg_key, cand_mask)
-                        if not closes:
-                            continue
-                        if nh > 0 or (nh == 0 and nt >= 0):
-                            tot_h += nh
-                            tot_t += nt
-                            members.append(dep_id)
+                    m_bits = valid_bits
+                    if cand_mask == 0:
+                        while m_bits:
+                            lsb = m_bits & -m_bits
+                            d_idx = lsb.bit_length() - 1
+                            m_bits ^= lsb
+                            tot_h += open_th[d_idx]
+                            tot_t += open_tt[d_idx]
+                            members.append(dep_order[d_idx])
+                    elif same_gap:
+                        inv_mask = ~cand_mask
+                        u = uc_single.get(cand_mask)
+                        if u is None:
+                            u = _opened_mask_cost(cand_mask, advs_pkg, 1, single_gap, day)
+                            uc_single[cand_mask] = u
+                        uh, ut = u
+                        if not any_deltas:
+                            while m_bits:
+                                lsb = m_bits & -m_bits
+                                d_idx = lsb.bit_length() - 1
+                                m_bits ^= lsb
+                                if (open_masks[d_idx] & inv_mask) == 0:
+                                    continue
+                                cr = dep_crit[d_idx]
+                                nh = open_th[d_idx] - cr * uh
+                                nt = open_tt[d_idx] - cr * ut
+                                if nh > 0 or (nh == 0 and nt >= 0):
+                                    tot_h += nh
+                                    tot_t += nt
+                                    members.append(dep_order[d_idx])
+                        else:
+                            while m_bits:
+                                lsb = m_bits & -m_bits
+                                d_idx = lsb.bit_length() - 1
+                                m_bits ^= lsb
+                                if (open_masks[d_idx] & inv_mask) == 0:
+                                    continue
+                                cr = dep_crit[d_idx]
+                                nh = open_th[d_idx] - cr * uh
+                                nt = open_tt[d_idx] - cr * ut
+                                if delta_masks[d_idx] & cand_mask:
+                                    for b, dh, dt in dep_deltas[d_idx]:
+                                        if cand_mask & b:
+                                            nh += dh
+                                            nt += dt
+                                if nh > 0 or (nh == 0 and nt >= 0):
+                                    tot_h += nh
+                                    tot_t += nt
+                                    members.append(dep_order[d_idx])
+                    else:
+                        inv_mask = ~cand_mask
+                        unit_by_gap: dict[int, tuple[int, int]] = {}
+                        while m_bits:
+                            lsb = m_bits & -m_bits
+                            d_idx = lsb.bit_length() - 1
+                            m_bits ^= lsb
+                            if (open_masks[d_idx] & inv_mask) == 0:
+                                continue
+                            g = dep_gap[d_idx]
+                            u = unit_by_gap.get(g)
+                            if u is None:
+                                uc_g = unit_cost_cache.get((pkg_key, g))
+                                if uc_g is None:
+                                    uc_g = {}
+                                    unit_cost_cache[(pkg_key, g)] = uc_g
+                                u = uc_g.get(cand_mask)
+                                if u is None:
+                                    u = _opened_mask_cost(cand_mask, advs_pkg, 1, g, day)
+                                    uc_g[cand_mask] = u
+                                unit_by_gap[g] = u
+                            cr = dep_crit[d_idx]
+                            nh = open_th[d_idx] - cr * u[0]
+                            nt = open_tt[d_idx] - cr * u[1]
+                            if delta_masks[d_idx] & cand_mask:
+                                for b, dh, dt in dep_deltas[d_idx]:
+                                    if cand_mask & b:
+                                        nh += dh
+                                        nt += dt
+                            if nh > 0 or (nh == 0 and nt >= 0):
+                                tot_h += nh
+                                tot_t += nt
+                                members.append(dep_order[d_idx])
                     if members:
-                        members.sort()
-                        cost = 0 if (pkg_key, vk) in opened_shared else 1
-                        pkey = _priority_key(tot_h, tot_t, cost, (0, eco, pkg, vs, members[0]))
+                        vk, vs = active_releases[idx]
+                        pkey = _priority_key(tot_h, tot_t, 1, (0, eco, pkg, vs, members[0]))
                         heapq.heappush(
                             heap,
-                            (pkey, ("shared", pkg_key, idx, vk, vs, gen, members)),
+                            (pkey, ("shared", pkg_key, idx, vk, vs, members)),
                         )
+
+            def push_single_shared_release(pkg_key: tuple[str, str], idx: int) -> None:
+                dep_ids = non_plain_deps_by_pkg.get(pkg_key)
+                if not dep_ids:
+                    return
+                active_releases, _, masks, _, _, _, reqs_list, _, _, _ = self._get_pkg_masks(pkg_key)
+                vk, vs = active_releases[idx]
+                reqs = reqs_list[idx]
+                cand_mask = masks[idx]
+                tot_h = 0
+                tot_t = 0
+                members: list[str] = []
+                for dep_id in dep_ids:
+                    ctx = ctxs[dep_id]
+                    if pkg_key in ctx.fixed or vk <= ctx.curr[pkg_key]:
+                        continue
+                    if (ctx.open_mask_by_pkg[pkg_key] & ~cand_mask) == 0:
+                        continue
+                    if not ctx.is_single_valid(pkg_key, vk, reqs):
+                        continue
+                    nh, nt, _ = ctx.eval_mask(pkg_key, cand_mask)
+                    if nh > 0 or (nh == 0 and nt >= 0):
+                        tot_h += nh
+                        tot_t += nt
+                        members.append(dep_id)
+                if members:
+                    members.sort()
+                    eco, pkg = pkg_key
+                    cost = 0 if (pkg_key, vk) in opened_shared else 1
+                    pkey = _priority_key(tot_h, tot_t, cost, (0, eco, pkg, vs, members[0]))
+                    heapq.heappush(
+                        heap,
+                        (pkey, ("shared", pkg_key, idx, vk, vs, members)),
+                    )
 
             def push_lazy_dep_pkg(dep_id: str, pkg_key: tuple[str, str], min_size: int) -> None:
                 ctx = ctxs[dep_id]
                 if pkg_key in ctx.fixed or pkg_key not in ctx.open_mask_by_pkg or pkg_key in ctx.infeasible_pkgs:
                     return
+                pf = ctx.p1_fail.get(pkg_key)
+                if pf is not None and pf[0] == ctx.fixed_gen and min_size >= pf[1]:
+                    return
+                d_gen = dep_gen[dep_id]
+                qkey = (dep_id, pkg_key, min_size)
+                if lazy_queued_gen.get(qkey) == d_gen:
+                    return
+                lazy_queued_gen[qkey] = d_gen
                 tot_h, tot_t = ctx.open_totals_by_pkg[pkg_key]
                 eco, pkg = pkg_key
                 # Admissible optimistic upper bound (cost = 1) for any upgrade set of cost >= 1.
                 pkey = _priority_key(tot_h, tot_t, 1, (1, dep_id, eco, pkg, min_size))
                 heapq.heappush(heap, (pkey, ("lazy_set", dep_id, pkg_key, min_size)))
 
-            # Seed Phase 1 heap: eager shared pools (small count of packages) + lazy per-deployment sets.
+            # Seed Phase 1 heap: eager shared pools (once per exposed non-plain package) + lazy per-deployment sets.
             for pkg_key in non_plain_deps_by_pkg:
-                push_non_plain_pkg(pkg_key, 0)
+                seed_non_plain_pkg(pkg_key)
 
             for dep_id, ctx in ctxs.items():
                 for pkg_key in ctx.exposed_pkgs:
@@ -1757,11 +2605,11 @@ class Domain:
                 dep_id: str,
                 assign: dict[tuple[str, str], tuple[int, tuple, str]],
                 requeue_unblocked: bool = False,
-            ) -> list[tuple[str, str]]:
+            ) -> list[tuple[tuple[str, str], int]]:
                 nonlocal used_slots
                 ctx = ctxs[dep_id]
-                newly_shared_pkgs: list[tuple[str, str]] = []
-                for pk, (_, vk, vs) in assign.items():
+                newly_shared_rels: list[tuple[tuple[str, str], int]] = []
+                for pk, (a_idx, vk, vs) in assign.items():
                     eco, pkg = pk
                     ctx.commit(pk, vk, vs)
                     upgrades.append(
@@ -1775,18 +2623,15 @@ class Domain:
                     if eco == "plain":
                         used_slots += 1
                     elif (pk, vk) not in opened_shared:
-                        opened_shared.add((pk, vk))
-                        opened_shared_pkgs.add(pk)
-                        shared_pkg_ver[pk] = shared_pkg_ver.get(pk, 0) + 1
-                        eco_shared_ver[eco] = eco_shared_ver.get(eco, 0) + 1
+                        record_opened_shared(pk, a_idx, vk)
                         used_slots += 1
                         if pk in non_plain_deps_by_pkg:
-                            newly_shared_pkgs.append(pk)
+                            newly_shared_rels.append((pk, a_idx))
                 dep_gen[dep_id] += 1
                 if requeue_unblocked:
                     for pk in assign:
                         notify_unblocked(dep_id, pk)
-                return newly_shared_pkgs
+                return newly_shared_rels
 
             def piggyback_shared_assign(
                 assign: dict[tuple[str, str], tuple[int, tuple, str]],
@@ -1902,22 +2747,35 @@ class Domain:
                     break
                 kind = payload[0]
                 if kind == "shared":
-                    _, pkg_key, idx, vk, vs, gen, members = payload
-                    if gen != pkg_gen[pkg_key]:
-                        continue
+                    _, pkg_key, idx, vk, vs, members = payload
                     cost = 0 if (pkg_key, vk) in opened_shared else 1
                     if cost > rem_slots:
                         continue
-                    reqs = self._get_pkg_masks(pkg_key)[6][idx]
+                    pm = self._get_pkg_masks(pkg_key)
+                    reqs = pm[6][idx]
                     valid_members = [
                         d for d in members
-                        if pkg_key not in ctxs[d].fixed and ctxs[d].is_single_valid(pkg_key, vk, reqs)
+                        if dep_gen[d] == 0
+                        or (pkg_key not in ctxs[d].fixed and ctxs[d].is_single_valid(pkg_key, vk, reqs))
                     ]
-                    if len(valid_members) != len(members):
-                        pkg_gen[pkg_key] += 1
-                        push_non_plain_pkg(pkg_key, pkg_gen[pkg_key])
+                    if not valid_members:
                         continue
                     eco, pkg = pkg_key
+                    if len(valid_members) < len(members):
+                        cand_mask = pm[2][idx]
+                        tot_h = 0
+                        tot_t = 0
+                        for dep_id in valid_members:
+                            nh, nt, _ = ctxs[dep_id].eval_mask(pkg_key, cand_mask)
+                            tot_h += nh
+                            tot_t += nt
+                        new_pkey = _priority_key(tot_h, tot_t, cost, (0, eco, pkg, vs, valid_members[0]))
+                        if heap and new_pkey > heap[0][0]:
+                            heapq.heappush(
+                                heap,
+                                (new_pkey, ("shared", pkg_key, idx, vk, vs, valid_members)),
+                            )
+                            continue
                     for dep_id in valid_members:
                         ctxs[dep_id].commit(pkg_key, vk, vs)
                         dep_gen[dep_id] += 1
@@ -1931,15 +2789,11 @@ class Domain:
                         )
                         notify_unblocked(dep_id, pkg_key)
                     if (pkg_key, vk) not in opened_shared:
-                        opened_shared.add((pkg_key, vk))
-                        opened_shared_pkgs.add(pkg_key)
-                        shared_pkg_ver[pkg_key] = shared_pkg_ver.get(pkg_key, 0) + 1
-                        eco_shared_ver[eco] = eco_shared_ver.get(eco, 0) + 1
+                        record_opened_shared(pkg_key, idx, vk)
                         used_slots += 1
-                    pkg_gen[pkg_key] += 1
-                    push_non_plain_pkg(pkg_key, pkg_gen[pkg_key])
                 elif kind == "lazy_set":
                     _, dep_id, p_target, min_sz = payload
+                    lazy_queued_gen.pop((dep_id, p_target, min_sz), None)
                     ctx = ctxs[dep_id]
                     if p_target in ctx.fixed or p_target in ctx.infeasible_pkgs:
                         continue
@@ -1947,7 +2801,7 @@ class Domain:
                     res = ctx.solve_upgrade_set(
                         p_target,
                         opened_shared,
-                        opened_shared_pkgs,
+                        opened_shared_idxs,
                         shared_pkg_ver,
                         max_cost=rem_slots,
                         require_positive=True,
@@ -1962,9 +2816,8 @@ class Domain:
                         newly_shared = commit_assign(dep_id, assign, requeue_unblocked=True)
                         if newly_shared:
                             piggyback_shared_assign(assign)
-                            for pk in newly_shared:
-                                pkg_gen[pk] += 1
-                                push_non_plain_pkg(pk, pkg_gen[pk])
+                            for pk, a_idx in newly_shared:
+                                push_single_shared_release(pk, a_idx)
                     else:
                         heapq.heappush(
                             heap,
@@ -1991,20 +2844,19 @@ class Domain:
                     newly_shared = commit_assign(dep_id, assign, requeue_unblocked=True)
                     if newly_shared:
                         piggyback_shared_assign(assign)
-                        for pk in newly_shared:
-                            pkg_gen[pk] += 1
-                            push_non_plain_pkg(pk, pkg_gen[pk])
+                        for pk, a_idx in newly_shared:
+                            push_single_shared_release(pk, a_idx)
 
             # Phase 1b: 0-cost piggybacking for any multi-package non-plain dependency sets
             # whose entire set is already covered by opened_shared. Because opened_shared
             # never changes at max_cost=0, deployments are solved independently.
-            if opened_shared_pkgs:
+            if opened_shared_idxs:
                 for dep_id in sorted(ctxs):
                     ctx = ctxs[dep_id]
                     dep_changed = True
                     while dep_changed:
                         dep_changed = False
-                        cand_pkgs = ctx.exposed_pkgs & opened_shared_pkgs
+                        cand_pkgs = ctx.exposed_pkgs & opened_shared_idxs.keys()
                         if not cand_pkgs:
                             break
                         for pkg_key in sorted(cand_pkgs):
@@ -2013,7 +2865,7 @@ class Domain:
                             res = ctx.solve_upgrade_set(
                                 pkg_key,
                                 opened_shared,
-                                opened_shared_pkgs,
+                                opened_shared_idxs,
                                 shared_pkg_ver,
                                 max_cost=0,
                                 require_positive=True,
@@ -2042,7 +2894,7 @@ class Domain:
                         res = ctx.solve_upgrade_set(
                             pkg_key,
                             opened_shared,
-                            opened_shared_pkgs,
+                            opened_shared_idxs,
                             shared_pkg_ver,
                             max_cost=rem_slots,
                             require_positive=False,
@@ -2071,7 +2923,7 @@ class Domain:
                         res = ctx.solve_upgrade_set(
                             pkg_key,
                             opened_shared,
-                            opened_shared_pkgs,
+                            opened_shared_idxs,
                             shared_pkg_ver,
                             max_cost=rem_slots,
                             require_positive=False,
@@ -2096,7 +2948,7 @@ class Domain:
                         res = ctx.solve_upgrade_set(
                             pkg_key,
                             opened_shared,
-                            opened_shared_pkgs,
+                            opened_shared_idxs,
                             shared_pkg_ver,
                             max_cost=rem_slots,
                             require_positive=False,
