@@ -196,7 +196,7 @@ class Service:
             if e["op"] == "reset":
                 self._apply_reset(e["cfg"])
             elif e["op"] == "history_floor":
-                self.domain.as_of_floor = self.domain.day
+                self.domain.min_as_of = self.domain.day
             else:
                 if e["status"] < 400:
                     self._run(e["route"], e["params"], e["body"], e["caller"])
