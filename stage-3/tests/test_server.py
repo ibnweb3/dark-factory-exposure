@@ -251,6 +251,53 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(call("GET", "/deployments/zz?as_of=abc", token="O")[0], 404)  # path ids first
         self.assertEqual(call("GET", "/exposures?limit=0&as_of=abc", token="O")[0], 422)
 
+    def test_token_role_only_bodies(self):
+        rel = lambda day, key, tok: call("POST", "/releases", {"package": "libz", "version": "1.%d.0" % day, "day": day}, tok, key)
+        first = rel(1, "r1", "F")
+        self.assertEqual(first[0], 201)
+        # feed: role and no team_id
+        body = {"role": "feed", "token": "F2", "day": 2}
+        self.assertEqual(call("POST", "/tokens", body, "O", "t1"), (200, {"token": {"role": "feed", "day": 2}}))
+        self.assertEqual(call("POST", "/tokens", body, "O", "t1"), (200, {"token": {"role": "feed", "day": 2}}))
+        self.assertEqual(rel(2, "r2", "F")[0], 401)  # the old token is unknown
+        self.assertEqual(rel(2, "r2", "F2")[0], 201)  # the new one acts as the feed
+        self.assertEqual(rel(1, "r1", "F2"), first)  # keys belong to the caller, not the token
+        # scanner likewise
+        body = {"role": "scanner", "token": "S2", "day": 3}
+        self.assertEqual(call("POST", "/tokens", body, "O", "t2"), (200, {"token": {"role": "scanner", "day": 3}}))
+        scan = {"day": 3, "packages": []}
+        self.assertEqual(call("POST", "/deployments/d1/scans", scan, "S", "s1")[0], 401)
+        self.assertEqual(call("POST", "/deployments/d1/scans", scan, "S2", "s1")[0], 200)
+        # a team: team_id and no role
+        body = {"team_id": "t1", "token": "T1b", "day": 4}
+        self.assertEqual(call("POST", "/tokens", body, "O", "t3"), (200, {"token": {"team_id": "t1", "day": 4}}))
+        self.assertEqual(call("GET", "/deployments/d1", token="T1")[0], 401)
+        self.assertEqual(call("GET", "/deployments/d1", token="T1b")[0], 200)
+        # held now or before: 409 token_taken
+        for held in ("F", "F2", "S", "T1", "T1b", "O"):
+            reply = call("POST", "/tokens", {"role": "feed", "token": held, "day": 5}, "O", "u" + held)
+            self.assertEqual((reply[0], reply[1]["error"]["code"]), (409, "token_taken"), held)
+        # lenient forms that worked before still work
+        self.assertEqual(call("POST", "/tokens", {"team_id": "t2", "role": "team", "token": "T2b", "day": 5}, "O", "l1")[0], 200)
+        self.assertEqual(call("POST", "/tokens", {"team_id": "t1", "feed": True, "token": "F3", "day": 5}, "O", "l2")[0], 200)
+        # unknown team: 404; anything else is 422
+        self.assertEqual(call("POST", "/tokens", {"team_id": "zz", "token": "n1", "day": 5}, "O", "e1")[0], 404)
+        self.assertEqual(call("POST", "/tokens", {"role": "feed", "team_id": "zz", "token": "n2", "day": 5}, "O", "e2")[0], 404)
+        for bad in ({"token": "n3", "day": 5},
+                    {"role": "team", "token": "n4", "day": 5},
+                    {"role": "ops", "token": "n5", "day": 5},
+                    {"role": "feed", "scanner": True, "token": "n6", "day": 5},
+                    {"role": "feed", "token": "n7"},
+                    {"role": "feed", "token": "", "day": 5},
+                    {"role": "feed", "token": "n8", "day": 5, "extra": 1}):
+            self.assertEqual(call("POST", "/tokens", bad, "O", "b" + bad["token"])[0], 422, bad)
+        # the rotation is journalled: it survives a kill
+        self.kill()
+        self.start()
+        self.assertEqual(rel(5, "r3", "F"), (401, {"error": {"code": "unauthenticated", "message": "missing or unknown token"}}))
+        self.assertEqual(rel(5, "r3", "F3")[0], 201)
+        self.assertEqual(call("POST", "/deployments/d1/scans", {"day": 5, "packages": []}, "S2", "s5")[0], 200)
+
     def test_concurrent_releases(self):
         def post(i):
             return call("POST", "/releases", {"package": "p%d" % i, "version": "1.0.0", "day": 1}, "F", "k%d" % i)[0]

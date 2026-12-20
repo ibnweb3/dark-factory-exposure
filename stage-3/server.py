@@ -78,11 +78,12 @@ VALIDATORS = {
 
 
 def validate_token_body(body):
+    """token, day and one selector: `role` (feed, scanner, team) or `team_id` (a team's token)."""
     allowed = {"team_id", "token", "day", "role", "feed", "scanner"}
     if not isinstance(body, dict) or set(body) - allowed:
         raise invalid("unexpected or missing fields")
     team_id, token, day = body.get("team_id"), body.get("token"), body.get("day")
-    if not isinstance(team_id, str) or not ID_RE.match(team_id):
+    if team_id is not None and (not isinstance(team_id, str) or not ID_RE.match(team_id)):
         raise invalid("team_id must be an id")
     if not isinstance(token, str) or not 1 <= len(token) <= 1024:
         raise invalid("token must be a non-empty string")
@@ -100,6 +101,8 @@ def validate_token_body(body):
             kind = sel
         else:
             raise invalid("invalid " + sel)
+    if kind == "team" and team_id is None:
+        raise invalid("name a team_id, or a role of feed or scanner")
     return {"team_id": team_id, "token": token, "day": day, "kind": kind}
 
 
@@ -156,13 +159,15 @@ class Service:
     def _apply_token(self, body):
         if body["token"] in self.held:
             raise fail(409, "token_taken", "token already used")
-        caller = {"team": "team:" + body["team_id"], FEED: FEED, SCANNER: SCANNER}[body["kind"]]
+        caller = "team:" + body["team_id"] if body["kind"] == "team" else body["kind"]
         for old in [t for t, c in self.tokens.items() if c == caller]:
             del self.tokens[old]
         self.tokens[body["token"]] = caller
         self.held.add(body["token"])
         self.domain.day = max(self.domain.day, body["day"])
-        return {"token": {"team_id": body["team_id"], "day": body["day"]}}
+        if body["kind"] == "team":
+            return {"token": {"team_id": body["team_id"], "day": body["day"]}}
+        return {"token": {"role": body["kind"], "day": body["day"]}}
 
     def _run(self, route, params, body, caller=""):
         d = self.domain
@@ -283,7 +288,7 @@ class Service:
             return ok, self._read(route, params, caller, url.query)
         raw_body = body = self._parse_body(raw)
         body = VALIDATORS[route](body) if route in VALIDATORS else validate_token_body(body)
-        if route == "token" and "team:" + body["team_id"] not in self.tokens.values():
+        if route == "token" and body["team_id"] is not None                 and "team:" + body["team_id"] not in self.tokens.values():
             raise fail(404, "not_found", "unknown team")
         if route == "freeze":
             self._check_deployment(body["deployment_id"], caller)
