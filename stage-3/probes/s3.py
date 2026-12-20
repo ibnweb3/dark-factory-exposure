@@ -939,5 +939,177 @@ def scale_requires_via_asof_plan():
     ok(time.time() - t0 < 10, "import %.1fs" % (time.time() - t0))
     eq(st_ok(call("GET", "/summary?as_of=1", None, O), 200)["open_exposures"], len(got))
 
+# ------------------------------------------------------------------ rule 3 / rule 4 independent cross-check
+clause("Q.4", "rule 3 consistency and rule 4 completeness checked by brute force on small random instances (independent checker)")
+clause("Q.5", "rule 3 consistency and rule 4 (singleton additions) checked on a larger random instance, plan within 1 s")
+
+def consistent(running_d, ups, rels):
+    """True when, after upgrades `ups` ((eco,pkg)->version) on a deployment running `running_d`, every requirement of an
+    upgraded package and every requirement on an upgraded package holds."""
+    new = dict(running_d); new.update(ups)
+    for q, v in new.items():
+        for r in rels.get((q[0], q[1], vk(q[0], v)), []):
+            x = (q[0], r["package"])
+            if q in ups or x in ups:
+                if x not in new or not inr(q[0], new[x], r["range"]):
+                    return False
+    return True
+
+def covers(eco, v, advs_for_pkg):
+    return [a for a in advs_for_pkg if inr(eco, v, a)]
+
+def rule4_violation(plan_, running, rels, released, advs, slots, brute=True):
+    """Looks for a set of extra upgrades of ONE deployment that rule 3 allows together with the plan (<= slots slots) and that
+    closes an open exposure. advs: {(eco,pkg): [range,...]-per-advisory list of ranges-lists}. Returns a description or None.
+    brute=False: only singleton additions (sound, incomplete)."""
+    import itertools
+    used = slot_count(plan_["upgrades"])
+    if used >= slots:
+        return None
+    by = {}
+    for u in plan_["upgrades"]:
+        by.setdefault(u["deployment_id"], {})[(u["ecosystem"], u["package"])] = u["version"]
+    def slots_with(extra_by_dep):
+        ups = list(plan_["upgrades"])
+        for d, m in extra_by_dep.items():
+            for k, v in m.items():
+                ups.append({"deployment_id": d, "ecosystem": k[0], "package": k[1], "version": v})
+        return slot_count(ups)
+    for d, run_d in running.items():
+        U = by.get(d, {})
+        cand = {}
+        for k, cur in run_d.items():
+            if k in U:
+                continue
+            newer = [w for w in released.get(k, []) if vk(k[0], w) > vk(k[0], cur)]
+            if newer:
+                cand[k] = newer
+        keys = sorted(cand)
+        def closes(P, w):
+            cur = run_d[P]
+            for rngs in advs.get(P, []):
+                if any(inr(P[0], cur, r) for r in rngs):
+                    if not any(inr(P[0], w, r) for r in rngs):
+                        return True
+            return False
+        if brute:
+            choices = [[None] + cand[k] for k in keys]
+            for combo in itertools.product(*choices):
+                X = {k: w for k, w in zip(keys, combo) if w is not None}
+                if not X or not any(closes(k, w) for k, w in X.items()):
+                    continue
+                allu = dict(U); allu.update(X)
+                if consistent(run_d, allu, rels) and slots_with({d: X}) <= slots:
+                    return "deployment %s: adding %r closes an exposure within %d slots (plan used %d)" % (d, X, slots, used)
+        else:
+            for k in keys:
+                for w in cand[k]:
+                    if closes(k, w):
+                        allu = dict(U); allu[k] = w
+                        if consistent(run_d, allu, rels) and slots_with({d: {k: w}}) <= slots:
+                            return "deployment %s: adding %r closes an exposure within %d slots (plan used %d)" % (d, {k: w}, slots, used)
+    return None
+
+@p3("Q.4", "Q.1")
+def plan_rule3_rule4_bruteforce_small():
+    import random
+    rnd = random.Random(2024)
+    for trial in range(45):
+        eco = rnd.choice(["plain", "wren"])
+        nd = rnd.choice([1, 2])
+        deps = [{"deployment_id": "d%d" % i, "team_id": "t1", "criticality": 1 + i, "windows": list(range(7))} for i in range(1, nd + 1)]
+        reset(deps)
+        pk = ["pa", "pb", "pc", "pd"][:rnd.choice([3, 4])]
+        vers = ["1.0.0", "1.5.0", "2.0.0", "3.0.0"][:rnd.choice([3, 4])]
+        rels = {}; released = {}
+        for p in pk:
+            for v in vers:
+                reqs = []
+                for x in rnd.sample([y for y in pk if y != p], rnd.randrange(0, 3)):
+                    a = rnd.choice([None, "1.0.0", "1.5.0", "2.0.0"]); b = rnd.choice([None, "2.0.0", "3.0.0"])
+                    if a and b and vk(eco, a) >= vk(eco, b):
+                        a = None
+                    reqs.append(rq(x, a, b))
+                st_ok(rl(eco, p, v, 0, reqs), 201)
+                rels[(eco, p, vk(eco, v))] = reqs
+            released[(eco, p)] = list(vers)
+        advs = {}
+        n_adv = rnd.randrange(2, 5)
+        for i in range(n_adv):
+            p = rnd.choice(pk)
+            b = rnd.choice(["1.5.0", "2.0.0", "3.0.0"]); a = rnd.choice([None, "1.0.0"])
+            if a and vk(eco, a) >= vk(eco, b):
+                a = None
+            st_ok(advx(eco, "A%d" % i, p, [R(a, b)], 10 + 10 * i), 201)
+            advs.setdefault((eco, p), []).append([R(a, b)])
+        running = {}
+        for d in deps:
+            ps = rnd.sample(pk, rnd.randrange(2, len(pk) + 1))
+            running[d["deployment_id"]] = {(eco, p): rnd.choice(vers[:3]) for p in ps}
+            st_ok(scanx(d["deployment_id"], [(eco, k[1], v) for k, v in running[d["deployment_id"]].items()], 1), 200)
+        for slots, day in ((1, 7), (2, 8), (3, 9), (5, 10), (40, 11)):
+            p = st_ok(plan(day, slots), 201)["plan"]
+            label = "trial %d eco %s slots %d" % (trial, eco, slots)
+            plan_ok(p, running, rels, label)
+            ok(slot_count(p["upgrades"]) <= slots, "%s: slot count %d" % (label, slot_count(p["upgrades"])))
+            for u in p["upgrades"]:
+                ok(u["version"] in released[(u["ecosystem"], u["package"])], "%s: unreleased version" % label)
+            v = rule4_violation(p, running, rels, released, advs, slots, brute=True)
+            ok(v is None, "%s: rule 4 violated: %s; plan=%r" % (label, v, p["upgrades"]))
+
+@p3("Q.5", slow=True)
+def plan_rule3_rule4_medium_random():
+    import random
+    rnd = random.Random(77)
+    from concurrent.futures import ThreadPoolExecutor
+    for eco in ("plain", "wren"):
+        deps = [{"deployment_id": "dep%03d" % i, "team_id": "t1", "criticality": 1 + i % 5, "windows": list(range(7))} for i in range(40)]
+        reset(deps)
+        pk = ["pkg%02d" % i for i in range(40)]
+        vers = ["1.%d.0" % j for j in range(12)]
+        rels = {}; released = {}
+        jobs = []
+        for pi, p in enumerate(pk):
+            for v in vers:
+                reqs = []
+                if pi:
+                    for x in rnd.sample(pk[:pi], min(pi, rnd.randrange(0, 4))):
+                        a = rnd.randrange(0, 8); b = rnd.randrange(a + 1, 13)
+                        reqs.append(rq(x, "1.%d.0" % a, "1.%d.0" % b) if rnd.random() < .7 else rq(x))
+                jobs.append({"ecosystem": eco, "package": p, "version": v, "day": 0, "requires": reqs})
+                rels[(eco, p, vk(eco, v))] = reqs
+            released[(eco, p)] = list(vers)
+        with ThreadPoolExecutor(30) as ex:
+            res = list(ex.map(lambda b: call("POST", "/releases", b, F), jobs))
+        ok(all(r[0] == 201 for r in res), "releases")
+        advs = {}
+        jobs = []
+        for i in range(120):
+            p = rnd.choice(pk); a = rnd.randrange(0, 9); b = rnd.randrange(a + 1, 12)
+            advs.setdefault((eco, p), []).append([R("1.%d.0" % a, "1.%d.0" % b)])
+            jobs.append({"advisory_id": "adv%03d" % i, "ecosystem": eco, "package": p, "ranges": [R("1.%d.0" % a, "1.%d.0" % b)], "severity": rnd.randrange(0, 101), "likelihood": 1, "day": 0})
+        with ThreadPoolExecutor(30) as ex:
+            res = list(ex.map(lambda b: call("POST", "/advisories", b, F), jobs))
+        ok(all(r[0] == 201 for r in res), "advisories")
+        running = {}
+        scans = []
+        for d in deps:
+            ps = sorted(rnd.sample(pk, 12))
+            m = {(eco, p): "1.%d.0" % rnd.randrange(0, 12) for p in ps}
+            running[d["deployment_id"]] = m
+            scans.append((d["deployment_id"], {"day": 1, "packages": [{"ecosystem": eco, "package": k[1], "version": v} for k, v in m.items()]}))
+        with ThreadPoolExecutor(30) as ex:
+            res = list(ex.map(lambda a: call("POST", "/deployments/%s/scans" % a[0], a[1], S), scans))
+        ok(all(r[0] == 200 for r in res), "scans")
+        for slots, day in ((1000, 7), (30, 8), (200, 9)):
+            pl = plan(day, slots)
+            ok(run.LAST_MS[0] < 1000, "%s plan slots=%d took %.0f ms" % (eco, slots, run.LAST_MS[0]))
+            p = st_ok(pl, 201)["plan"]
+            label = "%s medium slots %d" % (eco, slots)
+            plan_ok(p, running, rels, label)
+            ok(slot_count(p["upgrades"]) <= slots)
+            v = rule4_violation(p, running, rels, released, advs, slots, brute=False)
+            ok(v is None, "%s: rule 4 violated (singleton addition): %s" % (label, v))
+
 if __name__ == "__main__":
     sys.exit(run.main())
