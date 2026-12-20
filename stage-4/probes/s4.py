@@ -183,6 +183,27 @@ def amendments_api():
     eq(adv_get("H1")["ranges"], [R("1.0rc1", "1.0.0.1")], "ranges as published")
     eq(call("POST", "/advisories/A1/amendments", {"day": 11, "severity": 1}, F, key=uid())[1]["advisory"]["amended_day"], 11)
 
+@p4("M.1", "4.3")
+def amendment_body_validation_precedes_stale():
+    reset()
+    st_ok(rel("libz", "1.0.0", 0), 201)
+    st_ok(adv("A1", "libz", [R()], 50, 1, 1), 201)
+    st_ok(advx("heron", "H1", "hl", [R("1.0", "2.0")], 50, 2), 201)
+    st_ok(rel("pad", "1.0.0", 30), 201)
+    # day 5 is stale (highest 30); an invalid body is 422 first (checked order: body, then stale_time)
+    err(amend("A1", 5, [R("1.0", None)]), 422, "validation_failed", "bad version text, stale day")
+    err(amend("A1", 5, [R(None, "01.0.0")]), 422, "validation_failed")
+    err(amend("A1", 5, [R("2.0.0", "1.0.0")]), 422, "validation_failed", "introduced after fixed, stale day")
+    err(amend("A1", 5, sev=101), 422, "validation_failed")
+    err(call("POST", "/advisories/A1/amendments", {"day": 5}, F), 422, "validation_failed", "neither field, stale day")
+    err(amend("A1", 5, [R("1.0.0", None)]), 409, "stale_time", "valid body, stale day")
+    # ecosystem-specific text: wren text is not a heron version
+    err(amend("H1", 5, [R("1.0.0-rc.1", None)]), 422, "validation_failed", "wren text in a heron advisory, stale day")
+    err(amend("H1", 5, [R("1.0rc1", None)]), 409, "stale_time", "valid heron text, stale day")
+    st_ok(amend("H1", 31, [R("1.0rc1", None)]), 200)
+    err(amend("H1", 31, [R("1.0.0-rc.1", None)]), 422, "validation_failed", "wren text in a heron advisory")
+    eq(adv_get("A1")["amended_day"], None, "refusals changed nothing")
+
 @p4("M.3")
 def withdrawals():
     reset()
