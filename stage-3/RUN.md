@@ -29,3 +29,9 @@ Restart check: `docker kill -s KILL exposure && docker start exposure`.
 - `domain.py`, `validation.py`, `versions.py` — business logic, validation, per-ecosystem version order
 - `dashboard.py`, `dashboard.html` — `GET /dashboard` operations page (no token, no external hosts)
 - `tests/` — `python -m unittest discover -s tests` (needs the modules above)
+
+## Known limits
+
+- Dense random requires (300 deployments x 30 packages, 30 packages with 100 releases each, 0-3 requires per release, 600 advisories, 1,000 slots) plan in about 0.9-1.0 s through `POST /plans`.
+- An adversarial chain in which every release requires 10 earlier packages, running through all 100 packages, plans in about 4 s at 1,000 slots, above the 1 s per-request limit.
+
