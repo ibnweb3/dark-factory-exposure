@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Exposure dashboard</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 1.5rem; color: #1b1f23; }
+  .controls { display: flex; gap: .5rem; align-items: center; margin-bottom: 1rem; flex-wrap: wrap; }
+  #dashboard-error { color: #a40e26; margin: .5rem 0; }
+  dl { display: grid; grid-template-columns: repeat(5, auto); gap: .25rem 1.5rem; margin: 1rem 0; }
+  dt { font-size: .8rem; color: #57606a; }
+  dd { margin: 0; font-size: 1.4rem; }
+  table { border-collapse: collapse; }
+  .row { display: grid; grid-template-columns: 12rem 12rem 8rem 6rem 8rem; padding: .25rem .5rem; border-bottom: 1px solid #d0d7de; }
+  .row.head { font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>Exposure</h1>
+<div class="controls">
+  <label>Ops token <input type="password" data-testid="dashboard-token" autocomplete="off"></label>
+  <button type="button" data-testid="dashboard-open">Open</button>
+  <button type="button" data-testid="dashboard-refresh">Refresh</button>
+  <label>Ecosystem
+    <select data-testid="exposures-ecosystem">
+      <option value="">All ecosystems</option>
+      <option value="plain">plain</option>
+      <option value="wren">wren</option>
+      <option value="heron">heron</option>
+      <option value="crane">crane</option>
+    </select>
+  </label>
+</div>
+<p id="dashboard-error" data-testid="dashboard-error" role="alert" hidden></p>
+<section id="fleet" hidden>
+  <dl>
+    <div><dt>Day</dt><dd data-testid="summary-day"></dd></div>
+    <div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+    <div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+    <div><dt>Exploited open</dt><dd data-testid="summary-exploited-open"></dd></div>
+    <div><dt>Risk</dt><dd data-testid="summary-risk"></dd></div>
+  </dl>
+  <div class="row head"><span>Deployment / advisory</span><span>Package</span><span>Version</span><span>Due</span><span>State</span></div>
+  <div data-testid="exposures"></div>
+</section>
+<script>
+"use strict";
+const $ = (id) => document.querySelector('[data-testid="' + id + '"]');
+const FIELDS = {
+  "summary-day": "day", "summary-open-exposures": "open_exposures", "summary-overdue": "overdue",
+  "summary-exploited-open": "exploited_open", "summary-risk": "risk",
+};
+let token = "";
+let generation = 0;
+
+function showError(message) {
+  $("dashboard-error").textContent = message;
+  $("dashboard-error").hidden = false;
+  document.getElementById("fleet").hidden = true;
+  $("exposures").replaceChildren();
+}
+
+async function get(path) {
+  const response = await fetch(path, { headers: { Authorization: "Bearer " + token } });
+  if (!response.ok) throw new Error(response.status === 401 || response.status === 403
+    ? "That token is not the ops token." : "The service answered " + response.status + ".");
+  return response.json();
+}
+
+function span(testid, text) {
+  const el = document.createElement("span");
+  if (testid) el.setAttribute("data-testid", testid);
+  el.textContent = text;
+  return el;
+}
+
+function row(e) {
+  const id = "exposure-" + e.deployment_id + "/" + e.advisory_id;
+  const el = document.createElement("div");
+  el.className = "row";
+  el.setAttribute("data-testid", id);
+  el.append(
+    span(null, e.deployment_id + " / " + e.advisory_id),
+    span(id + "-package", e.ecosystem + " " + e.package),
+    span(id + "-version", e.version),
+    span(id + "-due", String(e.fix_by)),
+    span(id + "-state", e.exploited ? "exploited" : e.overdue ? "overdue" : "open"));
+  return el;
+}
+
+async function load() {
+  const mine = ++generation;
+  const ecosystem = $("exposures-ecosystem").value;
+  try {
+    const summary = await get("/summary");
+    const query = "/exposures?limit=50" + (ecosystem ? "&ecosystem=" + encodeURIComponent(ecosystem) : "");
+    const exposures = await get(query);
+    if (mine !== generation) return;
+    for (const [testid, field] of Object.entries(FIELDS)) $(testid).textContent = String(summary[field]);
+    $("exposures").replaceChildren(...exposures.exposures.map(row));
+    $("dashboard-error").hidden = true;
+    document.getElementById("fleet").hidden = false;
+  } catch (err) {
+    if (mine === generation) showError(err.message);
+  }
+}
+
+$("dashboard-open").addEventListener("click", () => { token = $("dashboard-token").value; load(); });
+$("dashboard-refresh").addEventListener("click", load);
+$("exposures-ecosystem").addEventListener("change", () => { if (token) load(); });
+</script>
+</body>
+</html>
