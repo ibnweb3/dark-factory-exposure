@@ -963,9 +963,11 @@ def tokens():
     err(call("GET", "/summary", None, T1), 401, "unauthenticated")
 
 def rotate_feed(newtok, day):
-    for extra in ({"feed": True}, {"role": "feed"}, {"role": "feed", "feed": True}):
+    for extra in ({"role": "feed", "team_id": None}, {"feed": True}, {"role": "feed"}, {"role": "feed", "feed": True}):
         b = {"team_id": "t1", "token": newtok, "day": day}
         b.update(extra)
+        if b.get("team_id") is None:
+            del b["team_id"]
         res = call("POST", "/tokens", b, O)
         if res[0] == 200:
             return extra
@@ -1469,6 +1471,80 @@ def main():
     n = lambda s: sum(1 for r in rows if r[2] == s)
     print("\nPASS %d  FAIL %d  ERROR %d  WARN(soft) %d  SKIP %d" % (n("PASS"), n("FAIL"), n("ERROR"), n("WARN"), n("SKIP")))
     return 1 if bad else 0
+
+clause("5.5", "POST /tokens role-only body {role: feed|scanner, token, day} (no team_id): 200 {token:{role,day}}, old token dead, new acts, token_taken, keys scoped to the caller")
+
+def _tok(body, tok=O, **kw):
+    return call("POST", "/tokens", body, tok, **kw)
+
+@probe("5.5", "5.4")
+def tokens_role_only():
+    reset()
+    # keys survive rotation and are scoped to the caller (feed), not its token
+    k = uid()
+    r0 = call("POST", "/releases", {"package": "p", "version": "1.0.0", "day": 0}, F, key=k)
+    eq(r0[0], 201)
+    kt = uid()
+    r = _tok({"role": "feed", "token": "feed-2", "day": 1}, key=kt)
+    eq(r, (200, {"token": {"role": "feed", "day": 1}}), "feed rotation by role only")
+    eq(_tok({"role": "feed", "token": "feed-2", "day": 1}, key=kt), r, "replay of the rotation (not token_taken)")
+    err(_tok({"role": "feed", "token": "feed-3", "day": 1}, key=kt), 409, "idempotency_key_reuse")
+    err(call("POST", "/releases", {"package": "p", "version": "1.1.0", "day": 1}, F), 401, "unauthenticated", "old feed token is unknown")
+    st_ok(call("POST", "/releases", {"package": "p", "version": "1.1.0", "day": 1}, "feed-2"), 201, "new feed token acts as the feed")
+    eq(call("POST", "/releases", {"package": "p", "version": "1.0.0", "day": 0}, "feed-2", key=k), r0, "feed key kept after rotation")
+    err(call("GET", "/summary", None, "feed-2"), 403, "forbidden", "still only the feed")
+    # scanner
+    r = _tok({"role": "scanner", "token": "scan-2", "day": 2})
+    eq(r, (200, {"token": {"role": "scanner", "day": 2}}), "scanner rotation by role only")
+    err(call("POST", "/deployments/d1/scans", {"day": 2, "packages": []}, S), 401, "unauthenticated")
+    st_ok(call("POST", "/deployments/d1/scans", {"day": 2, "packages": []}, "scan-2"), 200)
+    err(call("POST", "/releases", {"package": "p", "version": "1.2.0", "day": 2}, "scan-2"), 403, "forbidden")
+    # team form unchanged
+    r = _tok({"team_id": "t1", "token": "team-2", "day": 3})
+    eq(r, (200, {"token": {"team_id": "t1", "day": 3}}))
+    err(dep("d1", T1), 401, "unauthenticated")
+    st_ok(dep("d1", "team-2"), 200)
+    # token_taken: any token held now or before, by any caller
+    for held in (F, S, O, T1, T2, "feed-2", "scan-2", "team-2"):
+        err(_tok({"role": "feed", "token": held, "day": 3}), 409, "token_taken", "role-only form, held %s" % held)
+        err(_tok({"role": "scanner", "token": held, "day": 3}), 409, "token_taken")
+        err(_tok({"team_id": "t2", "token": held, "day": 3}), 409, "token_taken")
+    # selector validation
+    for b in ({"token": "x1", "day": 3}, {"role": "ops", "token": "x2", "day": 3}, {"role": 5, "token": "x4", "day": 3},
+              {"role": "feed", "token": "", "day": 3}, {"role": "feed", "day": 3}, {"role": "feed", "token": "x5"}, {"role": "feed", "token": 5, "day": 3},
+              {"role": "feed", "token": "x6", "day": 3, "zzz": 1}, {"role": "feed", "token": "x7", "day": -1}, {"role": None, "token": "x8", "day": 3},
+              {"team_id": 5, "token": "x9", "day": 3}):
+        err(_tok(b), 422, "validation_failed", json.dumps(b))
+    err(_tok({"team_id": "nope", "token": "x10", "day": 3}), 404, "not_found")
+    err(_tok({"role": "feed", "token": "x11", "day": 1}), 409, "stale_time")
+    err(_tok({"role": "feed", "token": "x12", "day": 3}, F), 401, "unauthenticated", "old feed token cannot call ops endpoints")
+    err(_tok({"role": "feed", "token": "x12", "day": 3}, "feed-2"), 403, "forbidden", "only ops rotates")
+    err(_tok({"role": "feed", "token": "x12", "day": 3}, key=None), 422, "validation_failed", "Idempotency-Key required")
+    # chain of rotations; every earlier token stays held
+    st_ok(_tok({"role": "feed", "token": "feed-3", "day": 4}), 200)
+    st_ok(call("POST", "/releases", {"package": "p", "version": "1.3.0", "day": 4}, "feed-3"), 201)
+    err(call("POST", "/releases", {"package": "p", "version": "1.4.0", "day": 4}, "feed-2"), 401, "unauthenticated")
+    err(_tok({"role": "scanner", "token": "feed-2", "day": 4}), 409, "token_taken")
+    # refused requests changed nothing
+    st_ok(call("POST", "/releases", {"package": "p", "version": "1.4.0", "day": 4}, "feed-3"), 201)
+
+@probe("5.5", "12.5", needs_restart=True)
+def tokens_role_only_restart():
+    reset()
+    kt = uid()
+    r = _tok({"role": "scanner", "token": "scan-2", "day": 1}, key=kt)
+    eq(r[0], 200)
+    k = uid()
+    st_ok(call("POST", "/releases", {"package": "p", "version": "1.0.0", "day": 1}, F, key=k), 201)
+    st_ok(_tok({"role": "feed", "token": "feed-2", "day": 2}), 200)
+    do_restart()
+    err(call("POST", "/deployments/d1/scans", {"day": 2, "packages": []}, S), 401, "unauthenticated")
+    st_ok(call("POST", "/deployments/d1/scans", {"day": 2, "packages": []}, "scan-2"), 200)
+    err(call("POST", "/releases", {"package": "p", "version": "1.1.0", "day": 2}, F), 401, "unauthenticated")
+    st_ok(call("POST", "/releases", {"package": "p", "version": "1.1.0", "day": 2}, "feed-2"), 201)
+    eq(_tok({"role": "scanner", "token": "scan-2", "day": 1}, key=kt), r, "rotation replayed after restart")
+    eq(call("POST", "/releases", {"package": "p", "version": "1.0.0", "day": 1}, "feed-2", key=k)[0], 201, "feed key survives restart and rotation")
+    err(_tok({"role": "feed", "token": F, "day": 2}), 409, "token_taken", "held-before set survives restart")
 
 if __name__ == "__main__":
     sys.exit(main())
