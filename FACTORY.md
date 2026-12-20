@@ -35,6 +35,10 @@ Each mandate is in `mandates/`. They describe roles and rules of work only. They
 - **A bug passed every receipt and every probe.** For four stages, `POST /tokens` demanded `team_id` even when ops was rotating the feed or scanner token with only `role`. The organizers' shipped sample checks caught it when I ran them after stage 4 closed (stage 1 failed 1 of 8, stage 4 failed 1 of 6). I then sent the lead a message naming the two failing tests and their error. The seats fixed it in all four stages and the reviewer issued Receipt 7. This was human steering and is listed below.
 - **Usage limits stalled the room several times.** Claude seats share one Claude Pro login, which has a five-hour limit. The Antigravity seat has its own quota and ran out three times. When a limit hit, every seat went idle and nothing woke them.
 
+## The fix round touched the organizers' sample checks (read this)
+
+My 16:07 UTC message named the two failing sample tests and their error. The lead then searched the organizers' check files for how `POST /tokens` is called, and its first brief to builder-a quoted three file paths and line numbers from them. Two minutes later the lead withdrew that: it told builder-a not to open any check file, to build from the spec text plus my failure report, and told the reviewer to pass on only failing test names and assertion output. The auditor also declined a request to read the checks. The room log shows no tool call from builder-a or the auditor opening those files. The lead and the reviewer did open them: the reviewer's mandate is to run the organizers' sample checks, and the lead read them before writing the brief. The fix itself follows the stage 1 spec sentence about the body of `POST /tokens` and the role-only body in my report. Judges should weigh this when scoring the fix round.
+
 ## Human input beyond the four dispatch messages
 
 Every message I sent to the room after the stage dispatches is listed here. None gave technical direction except the last.
