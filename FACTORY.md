@@ -45,18 +45,18 @@ Every message I sent to the room after the stage dispatches is listed here. None
 
 | When (UTC) | What I sent |
 |---|---|
-| 2026-12-19 about 19:28 | Seats were interrupted by a usage limit that had reset: resume stage 2. |
-| 2026-12-20 about 04:53 | Usage limits had reset: continue until stage 4 is closed. |
-| 2026-12-20 about 08:11 | The builder-b seat was restarted and is ready: close stage 3, then continue. |
-| 2026-12-20 about 14:53 | The room was quiet for hours, limits may have reset: continue. |
-| 2026-12-20 about 15:13 | The builder-b seat was restarted, its quota is back: continue. |
-| 2026-12-20 about 16:04 | The shipped sample checks fail in stage 1 and stage 4 on `POST /tokens` with a role and no team: fix it. |
+| 2026-12-19 about 19:31 | Seats were interrupted by a usage limit that had reset: resume stage 2. |
+| 2026-12-20 about 04:56 | Usage limits had reset: continue until stage 4 is closed. |
+| 2026-12-20 about 08:14 | The builder-b seat was restarted and is ready: close stage 3, then continue. |
+| 2026-12-20 about 14:56 | The room was quiet for hours, limits may have reset: continue. |
+| 2026-12-20 about 15:16 | The builder-b seat was restarted, its quota is back: continue. |
+| 2026-12-20 about 16:07 | The shipped sample checks fail in stage 1 and stage 4 on `POST /tokens` with a role and no team: fix it. |
 
 I also restarted the builder-b process twice (once at about 07:53 and once at about 15:14 UTC) when it stopped answering. A restart wipes that seat's memory; the lead re-sent its task each time.
 
 ## Cost and time
 
-- Time from the first stage 1 dispatch (2026-12-19 16:32 UTC) to Receipt 7 (2026-12-20 16:48 UTC) is about 24 hours of wall clock, most of it idle waiting on usage limits.
+- Time from the first stage 1 dispatch (2026-12-19 16:35 UTC) to Receipt 7 (2026-12-20 16:48 UTC) is about 24 hours of wall clock, most of it idle waiting on usage limits.
 - `usage.json`: four Claude Code sessions, all claude-sonnet-5-5. Output tokens 554,656; cache reads about 150.6 million; cache writes about 6.1 million. These sessions were billed to a flat Claude Pro plan, so I paid no per-token cost.
 - The Antigravity seat does not appear in `usage.json` (the harness reads only Claude Code and Codex logs). It ran on a flat Google plan. I did not measure its tokens.
 - The final shipped checks, run on a fresh clone at commit 945ddf5: stages 1, 2, 3 and 4 all pass, highest contiguous stage 4.
