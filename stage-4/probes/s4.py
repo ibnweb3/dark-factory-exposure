@@ -203,7 +203,7 @@ def withdrawals():
     eq((r["withdrawn_day"], r["amended_day"], r["severity"], r["ranges"]), (6, None, 80, [R()]), "withdrawn record keeps ranges and severity")
     eq(adv_get("A1"), r)
     eq([e["advisory_id"] for e in ex_at()], ["A2", "A2"], "A1 exposes nothing from day 6")
-    eq([e["advisory_id"] for e in ex_at(5)], ["A1", "A1", "A2", "A2"], "history kept before the withdrawal")
+    eq([(e["deployment_id"], e["advisory_id"]) for e in ex_at(5)], [("d1", "A1"), ("d1", "A2"), ("d3", "A1"), ("d3", "A2")], "history kept before the withdrawal (deployment_id, then advisory_id order)")
     eq(sm_at(), {"day": 6, "open_exposures": 2, "overdue": 0, "exploited_open": 0, "risk": 3 * 20 + 5 * 20})
     # 409 withdrawn for everything, after validation and stale
     err(w({"day": 7}), 409, "withdrawn", "withdraw again")
@@ -358,10 +358,11 @@ def late_scan_retroactive():
     eq([e for e in ex_at(20) if e["deployment_id"] == "d1"], [], "closed by the day-20 scan")
     eq(cur("d1"), [])
     # (b) a late scan that reports a clean version in the middle splits d2's exposure into two
-    st_ok(scan("d2", [], 15), 200)
+    st_ok(scan("d2", [], 16), 200)
     eq(cur("d2"), [(20, 50, "1.0.0")], "now opened on day 20")
     eq([(e["opened_day"], e["fix_by"]) for e in ex_at(12) if e["deployment_id"] == "d2"], [(10, 40)], "as_of 12: the first run")
-    eq([e for e in ex_at(16) if e["deployment_id"] == "d2"], [], "gap 15..19")
+    eq([(e["opened_day"]) for e in ex_at(15) if e["deployment_id"] == "d2"], [10], "as_of 15: still the first run")
+    eq([e for e in ex_at(16) if e["deployment_id"] == "d2"], [], "gap 16..19")
     eq([(e["opened_day"]) for e in ex_at(25) if e["deployment_id"] == "d2"], [20])
     # (c) a late scan that finds d3 vulnerable earlier moves opened_day back (and fix_by with it)
     st_ok(scan("d3", [("libz", "1.0.0")], 18), 200)
@@ -375,8 +376,8 @@ def late_scan_retroactive():
     eq((d(25)["packages"][0]["version"], d(25)["last_scan_day"]), ("2.0.0", 20))
     eq((d(9)["packages"], d(9)["last_scan_day"]), ([], None))
     eq(dep("d2")[1]["deployment"]["last_scan_day"], 20)
-    eq(d(17, "d2")["packages"], [], "d2 reported nothing on day 15, runs nothing until day 20")
-    eq(d(19, "d2")["last_scan_day"], 15)
+    eq(d(17, "d2")["packages"], [], "d2 reported nothing on day 16, runs nothing until day 20")
+    eq(d(19, "d2")["last_scan_day"], 16)
     eq(d(14, "d2")["last_scan_day"], 10)
     # summary at as_of reflects the late scans too
     eq(sm_at(17)["open_exposures"], 1, "as_of 17: only d1 (late scan day 16 keeps the run; d2 empty; d3 not yet)")
@@ -596,11 +597,12 @@ def failed_upgrade_is_no_change():
     # the team failed; the scanner reports the same state later: nothing changes except last_scan_day
     r = st_ok(scan("d1", [("libz", "1.0.0")], 8), 200)
     es = ex_at()
-    eq((es[0]["opened_day"], es[0]["fix_by"], es[0]["version"]), (2, 32, "1.0.0"), "same exposure continues")
+    eq((es[0]["opened_day"], es[0]["fix_by"], es[0]["version"]), (2, 92, "1.0.0"), "same exposure continues (severity 50: +90)")
     eq(r["deployment"]["last_scan_day"], 8)
-    err(plan(7, 3), 409, "already_planned")
+    err(plan(7, 3), 409, "stale_time", "day 7 is below the highest day 8 (stale precedes already_planned)")
     p2 = st_ok(plan(8, 3), 201)["plan"]
     eq(p2["upgrades"], p["upgrades"], "same upgrade planned again the next day")
+    err(plan(8, 1), 409, "already_planned")
 
 # ===================================================================== reference model
 class Model:
