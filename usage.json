@@ -1,0 +1,15 @@
+{
+  "workspace": "C:\\Users\\IBN\\Documents\\Claude\\DarkFactory\\result",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 1856,
+      "cache_write": 6072186,
+      "cache_read": 150565469,
+      "output": 554656,
+      "first": "2026-12-19T16:32:20.158Z",
+      "last": "2026-12-20T16:45:16.688Z",
+      "sessions": 4
+    }
+  }
+}
