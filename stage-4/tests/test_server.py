@@ -270,6 +270,21 @@ class ServerTest(unittest.TestCase):
                         "as_of=2&known=3&known=4", "as_of=bad&known=3"):
                 self.assertEqual(call("GET", path + "?" + bad, token="O")[0], 422, (path, bad))
 
+    def test_body_errors_beat_stale_time(self):
+        """Section 4 order: a bad body is 422 even when the request would also be stale."""
+        call("POST", "/releases", {"ecosystem": "heron", "package": "libz", "version": "2.0", "day": 20}, "F", "r1")
+        adv = {"advisory_id": "A1", "ecosystem": "heron", "package": "libz", "day": 20, "severity": 50,
+               "likelihood": 10, "ranges": [{"introduced": "1.0", "fixed": "2.0"}]}
+        self.assertEqual(call("POST", "/advisories", adv, "F", "a1")[0], 201)
+        bad_range = {"day": 1, "ranges": [{"introduced": "1.0.0-rc", "fixed": None}]}  # not a heron version
+        self.assertEqual(call("POST", "/advisories/A1/amendments", bad_range, "F", "m1")[0], 422)
+        good_range = {"day": 1, "ranges": [{"introduced": "1.1", "fixed": None}]}
+        self.assertEqual(call("POST", "/advisories/A1/amendments", good_range, "F", "m2")[1]["error"]["code"],
+                         "stale_time")
+        self.assertEqual(call("POST", "/advisories/A1/exploited", {"day": 1, "since": 2}, "F", "e1")[0], 422)
+        self.assertEqual(call("POST", "/advisories/A1/exploited", {"day": 1, "since": 1}, "F", "e2")[1]["error"]["code"],
+                         "stale_time")
+
     def test_late_scans(self):
         call("POST", "/releases", {"package": "libz", "version": "1.0.0", "day": 20}, "F", "r1")
         scan = lambda day, key: call("POST", "/deployments/d1/scans", {"day": day, "packages": []}, "S", key)

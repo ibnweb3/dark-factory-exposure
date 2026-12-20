@@ -303,7 +303,10 @@ class Service:
         if method == "GET":
             return ok, self._read(route, params, caller, url.query)
         raw_body = body = self._parse_body(raw)
-        body = VALIDATORS[route](body) if route in VALIDATORS else validate_token_body(body)
+        if route == "amendment":  # ranges are in the advisory's ecosystem
+            body = validation.validate_amendment(body, self.domain.advisory_ecosystem(params["id"]))
+        else:
+            body = VALIDATORS[route](body) if route in VALIDATORS else validate_token_body(body)
         if route == "token" and "team:" + body["team_id"] not in self.tokens.values():
             raise fail(404, "not_found", "unknown team")
         if route in ("freeze", "acceptance"):
